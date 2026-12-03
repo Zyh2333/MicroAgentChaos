@@ -2,8 +2,8 @@
 import importlib
 import json
 from .core import number
-from .rules import LAYERS
-from .utils.observation_summary import READERS, read
+from .rules import LAYERS, TYPES, SERVICE_RULES, rule_lookup
+from .utils.observation_summary import READERS, SERVICE_READERS, read
 from .utils.native_data import services
 
 CHECKS = ('check_layer',)
@@ -12,7 +12,8 @@ DIAGNOSES = ('submit_diagnosis',)
 SUBMISSION_TOOLS = SUBMITS + DIAGNOSES
 EXTRA = ('read_evidence', 'read_evidence_graph')
 LAYER_TO_TOOL = {layer: 'check_layer' for layer in LAYERS}
-MODULES = READERS + CHECKS + EXTRA + SUBMITS + DIAGNOSES
+BASIC = CHECKS + EXTRA + SUBMISSION_TOOLS
+MODULES = READERS + BASIC
 # check_layer remains available internally (tests, dry runs) but the LLM-facing
 # entry points are submit_layer (Stage 1) and submit_diagnosis (Stage 2).
 PUBLIC = tuple(name for name in MODULES if name not in CHECKS)
@@ -34,7 +35,14 @@ def referenced_records(value):
 class Registry:
     def __init__(self, sample):
         self.sample = sample
-        self.modules = {name: importlib.import_module(f'{__package__}.tools.{name}') for name in MODULES}
+        self.service_level = sample.metric_trace_only
+        self.layers = tuple(services(sample)) if self.service_level else LAYERS
+        self.types = {} if self.service_level else TYPES
+        self.rules = rule_lookup(dict.fromkeys(self.layers, SERVICE_RULES) if self.service_level else None)
+        self.order_field = 'service_order' if self.service_level else 'layer_order'
+        self.readers = SERVICE_READERS if self.service_level else READERS
+        self.modules = {name: importlib.import_module(f'{__package__}.tools.{name}')
+                        for name in (*self.readers, *BASIC)}
         self.evidence, self.mechanisms, self.calls = {}, {}, []
         self.exposed_mechanisms = set()
         self.verifications = []
@@ -43,24 +51,22 @@ class Registry:
 
     def schemas(self, keep=None, stage=1):
         allowed = STAGE_TOOLS.get(stage, ())
-        names = [name for name in PUBLIC
-                 if name not in SUBMISSION_TOOLS or name in allowed]
+        names = [name for name in self.modules if name not in CHECKS
+                 and (name not in SUBMISSION_TOOLS or name in allowed)]
         if keep is not None:
             names = [name for name in names if name in keep]
         # The graph tool only exists when the bridge is enabled for this run.
         if getattr(self.agent, 'evidence_graph', None) is None:
             names = [name for name in names if name != 'read_evidence_graph']
-        return [{'type': 'function', 'function': {'name': name, 'description': module.DESCRIPTION,
-            'parameters': {'type': 'object', 'properties': {**({'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}} if name in READERS else {}),
-                **getattr(module, 'PARAMETERS', {})}, 'additionalProperties': False}}}
-                for name, module in ((name, self.modules[name]) for name in names)]
+        return [{'type': 'function', 'function': {'name': name, 'description': self._description(name),
+            'parameters': {'type': 'object', 'properties': self._properties(name), 'additionalProperties': False}}}
+                for name in names]
 
     def invoke(self, name, arguments=None, stage=1):
         if name not in self.modules:
             raise ValueError('未知数据工具；不提供日志规则分类工具')
         arguments = {} if arguments is None else arguments
-        properties = {**({'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}} if name in READERS else {}),
-                      **getattr(self.modules[name], 'PARAMETERS', {})}
+        properties = self._properties(name)
         if not isinstance(arguments, dict):
             raise ValueError('工具参数必须为 JSON object')
         unknown = sorted(set(arguments) - set(properties))
@@ -118,5 +124,22 @@ class Registry:
                 'stage': stage, 'text': text, 'references': refs,
                 'reason': '程序仅核验引用来源，诊断语义由 LLM 判断'}
         self.dedupe[key] = eid
-        from .utils.background_noise import policy
-        return {'evidence_id': eid, 'data': result, 'input_filter': policy(self.sample).report()}
+        return {'evidence_id': eid, 'data': result}
+
+    def _properties(self, name):
+        properties = {'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}} if name in self.readers else {}
+        properties.update(getattr(self.modules[name], 'PARAMETERS', {}))
+        if self.service_level and name in SUBMITS:
+            properties['layer'] = {'type': 'string', 'enum': list(self.layers),
+                                   'description': '来自清单的候选服务名'}
+        if self.service_level and name in DIAGNOSES:
+            properties['service_order'] = properties.pop('layer_order')
+            properties.pop('diagnoses')
+        return properties
+
+    def _description(self, name):
+        if self.service_level and name in SUBMITS:
+            return '提交一个候选服务的增量判断，layer 填服务名，附该服务的 R、CF 和 C 证据。'
+        if self.service_level and name in DIAGNOSES:
+            return '提交 Stage 2 服务排名 service_order、排序依据 ranking_basis 及 explanation。'
+        return self.modules[name].DESCRIPTION

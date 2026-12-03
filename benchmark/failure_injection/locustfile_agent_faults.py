@@ -17,6 +17,7 @@ from locust import HttpUser, between, task
 from agent_fault_task_catalog import (
     dataset_definitions as load_dataset_definitions,
     definitions_for_service as filter_definitions_for_service,
+    disabled_task_indices,
     parse_task_indices,
 )
 
@@ -56,11 +57,18 @@ def definitions_for_service(service: str):
 @lru_cache(maxsize=1)
 def task_pool():
     definitions, resources = definitions_for_service(TASK_SERVICE)
+    disabled = disabled_task_indices(DATASET, definitions)
+    requested = (parse_task_indices(TASK_INDEX, len(definitions)) if TASK_INDEX
+                 else range(len(definitions)))
+    indices = [index for index in requested if index not in disabled]
     if TASK_INDEX:
-        indices = parse_task_indices(TASK_INDEX, len(definitions))
-        definitions = [definitions[index] for index in indices]
+        if blocked := disabled.intersection(requested):
+            print(f"skipping disabled pure coding COMPLEX task indices for {TASK_SERVICE}: {sorted(blocked)}",
+                  flush=True)
         print(f"selected task indices for {TASK_SERVICE}: {indices}", flush=True)
-    return definitions, resources
+    if not indices:
+        raise RuntimeError(f"no enabled workload tasks for {DATASET}/{TASK_SERVICE}")
+    return [definitions[index] for index in indices], resources
 
 
 def resolve_prompt(item: dict, resources: dict) -> str:

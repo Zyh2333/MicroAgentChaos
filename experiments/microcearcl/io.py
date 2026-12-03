@@ -20,7 +20,9 @@ class Case:
     topology_mode: str
     fault_mode: str
     load: str
-    label: dict  # evaluation-only: never passed to Sample or the LLM
+    label: dict  # Evaluation-only, apart from namespace used to select input files.
+    namespace: str | None = None
+    application: str | None = None
 
 
 def discover(root, topology_modes=None, fault_modes=None, limit=None):
@@ -75,11 +77,12 @@ def discover(root, topology_modes=None, fault_modes=None, limit=None):
     return result[:limit] if limit is not None else result
 
 
-def load_sample(path, baseline=None, mode="runtime", namespace="agent-network", mask_csv_gen_auth=True,
-                topology_file=None):
+def load_sample(path, baseline=None, mode="runtime", namespace="agent-network",
+                topology_file=None, metric_trace_only=False):
     """Reuse MicroARCL's exact primary KPI loader; other modalities stay lazy."""
     sample = Sample(Path(path), baseline=baseline, mode=mode, namespace=namespace,
-                    mask_csv_gen_auth=mask_csv_gen_auth, topology_file=topology_file)
+                    topology_file=topology_file,
+                    metric_trace_only=metric_trace_only)
     metrics = sample.ns("metrics")
     files = ("success_rate.csv", "latency.csv", "svc_qps.csv")
     if all((metrics / f).is_file() for f in files):

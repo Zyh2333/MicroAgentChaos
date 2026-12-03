@@ -60,8 +60,8 @@ class Sample:
     cache: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     namespace: str = "agent-network"
-    mask_csv_gen_auth: bool = True
     topology_file: Path | None = None
+    metric_trace_only: bool = False
 
     def __post_init__(self):
         self.path = Path(self.path)
@@ -108,9 +108,6 @@ class Sample:
         """
         if self.mode != "runtime" or self.start is not None or self.end is not None:
             return False
-        mask = self.cache.get("csv_auth_mask")
-        if mask and mask.enabled and (mask.known_background_present or any(mask.records.values())):
-            return False  # Suppressed errors cannot become evidence that a boundary is healthy.
         coverage = self.json("observations/coverage.json", {})
         entry = coverage.get(kind, {}) if isinstance(coverage, dict) else {}
         native = [e for e in events if e.get("origin") == "telemetry" and e.get("kind") == kind]
@@ -122,8 +119,8 @@ class Sample:
     def normal(self):
         if "baseline" not in self.cache:
             self.cache["baseline"] = Sample(self.baseline, namespace=self.namespace,
-                                             mask_csv_gen_auth=self.mask_csv_gen_auth,
-                                             topology_file=self.topology_file) if self.baseline else None
+                                             topology_file=self.topology_file,
+                                             metric_trace_only=self.metric_trace_only) if self.baseline else None
         return self.cache["baseline"]
 
     def ns(self, suffix):

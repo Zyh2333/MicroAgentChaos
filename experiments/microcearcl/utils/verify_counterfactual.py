@@ -1,5 +1,6 @@
 """Verify cited data provenance and rule scope; hypothesis semantics belong to the LLM."""
-from ..rules import LAYERS, controls, counterfactuals, predictions
+from ..rules import controls, counterfactuals, predictions
+from .worklist import layers_for
 from .observation_evidence import raw_fact
 
 NAME = 'verify_counterfactual'
@@ -22,7 +23,7 @@ def run(agent, args):
                'coverage': tuple(predictions(layer)) + tuple(counterfactuals(layer))
                + tuple(controls(layer))}[role]
     fact = raw_fact(agent.registry, evidence_id, stage=1)
-    valid = (layer in LAYERS and fact is not None and isinstance(rule, str)
+    valid = (layer in layers_for(agent) and fact is not None and isinstance(rule, str)
              and rule in allowed and agent.registry.evidence.get(evidence_id, {}).get('tool') is not None)
     if valid:
         agent.verified.add((evidence_id, ROLES[role]))

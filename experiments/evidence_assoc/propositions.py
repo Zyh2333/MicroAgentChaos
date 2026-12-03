@@ -36,9 +36,9 @@ class Claim:
 
     @property
     def layer(self):
-        for separator in ("-", ":"):
+        for separator in (":", "-"):
             if separator in self.rule_id:
-                return self.rule_id.split(separator)[0]
+                return self.rule_id.rsplit(separator, 1)[0]
         return self.rule_id
 
 

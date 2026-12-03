@@ -8,6 +8,7 @@ layer's R rules become optional strengthening, and C controls never block.
 from ..rules import LAYERS, controls, counterfactuals, predictions
 
 REQUIRED_READERS = ('read_metrics', 'read_logs', 'read_execution_graph')
+SERVICE_REQUIRED_READERS = ('read_metrics', 'read_traces')
 # Unresolved layers remain optional, like previously parked unsupported layers.
 NONBLOCKING_STATES = ('excluded', 'unsupported', 'skipped', 'unresolved')
 
@@ -16,34 +17,44 @@ def record(assessments, layer):
     return assessments.get(layer) or {}
 
 
-def candidates(assessments):
-    return [layer for layer in LAYERS
+def layers_for(agent):
+    return getattr(getattr(agent, 'registry', None), 'layers', LAYERS)
+
+
+def readers_for(agent):
+    if getattr(agent.registry, 'service_level', False):
+        return SERVICE_REQUIRED_READERS
+    return REQUIRED_READERS
+
+
+def candidates(assessments, layers=LAYERS):
+    return [layer for layer in layers
             if record(assessments, layer).get('state') == 'candidate']
 
 
-def visible_candidates(assessments):
+def visible_candidates(assessments, layers=LAYERS):
     """Unassessed layers stay visible so a backend failure does not hide them."""
-    return [layer for layer in LAYERS
+    return [layer for layer in layers
             if record(assessments, layer).get('state') in (None, 'unsubmitted', 'candidate')]
 
 
-def parked(assessments):
-    return [layer for layer in LAYERS if record(assessments, layer).get('parked')]
+def parked(assessments, layers=LAYERS):
+    return [layer for layer in layers if record(assessments, layer).get('parked')]
 
 
-def skipped(assessments):
-    return [layer for layer in LAYERS
+def skipped(assessments, layers=LAYERS):
+    return [layer for layer in layers
             if record(assessments, layer).get('state') == 'skipped']
 
 
 def readers_done(agent):
-    return set(REQUIRED_READERS) <= set(agent.registry.calls)
+    return set(readers_for(agent)) <= set(agent.registry.calls)
 
 
-def required(assessments, skip_unsubmitted=False):
+def required(assessments, skip_unsubmitted=False, *, layers=LAYERS):
     """Work items that must be decided before Stage 2."""
     items = []
-    for layer in LAYERS:
+    for layer in layers:
         current = record(assessments, layer)
         state = current.get('state')
         if state in NONBLOCKING_STATES:
@@ -60,10 +71,10 @@ def required(assessments, skip_unsubmitted=False):
     return items
 
 
-def optional(assessments):
+def optional(assessments, layers=LAYERS):
     """Non-blocking strengthening: remaining R rules and C controls."""
     items = []
-    for layer in LAYERS:
+    for layer in layers:
         current = record(assessments, layer)
         state = current.get('state')
         cached = set(current.get('supported_rules', []))
@@ -87,14 +98,15 @@ def optional(assessments):
 
 def ready(agent, complete=False):
     """Readers done and no blocking work; ``complete`` skips unsubmitted layers."""
-    return readers_done(agent) and not required(agent.assessments, skip_unsubmitted=complete)
+    return readers_done(agent) and not required(agent.assessments, skip_unsubmitted=complete,
+                                                layers=layers_for(agent))
 
 
 def early_exit(agent, complete=False):
     """True when ``complete`` closes the stage with layers left unsubmitted."""
     return bool(complete) and ready(agent, complete=True) and any(
         record(agent.assessments, layer).get('state') in (None, 'unsubmitted')
-        for layer in LAYERS)
+        for layer in layers_for(agent))
 
 
 def skipped_record(layer):
@@ -110,7 +122,7 @@ def skipped_record(layer):
 def freeze_skipped(agent):
     """Materialize unsubmitted layers as skipped so they never inflate candidates."""
     frozen = []
-    for layer in LAYERS:
+    for layer in layers_for(agent):
         current = agent.assessments.get(layer)
         if current is None or current.get('state') in (None, 'unsubmitted'):
             agent.assessments[layer] = skipped_record(layer)
@@ -118,10 +130,10 @@ def freeze_skipped(agent):
     return frozen
 
 
-def effects(before, after):
+def effects(before, after, layers=LAYERS):
     """Pruning effects of one submission, for the compact feedback payload."""
     cached, pruned, closed, reasons = [], [], [], {}
-    for layer in LAYERS:
+    for layer in layers:
         old = before.get(layer) or {}
         new = after.get(layer) or {}
         state = new.get('state')
@@ -140,9 +152,10 @@ def effects(before, after):
 
 
 def summary(agent):
-    return {'required': required(agent.assessments),
-            'optional': optional(agent.assessments),
-            'candidates': candidates(agent.assessments),
-            'parked': parked(agent.assessments),
-            'skipped': skipped(agent.assessments),
+    layers = layers_for(agent)
+    return {'required': required(agent.assessments, layers=layers),
+            'optional': optional(agent.assessments, layers),
+            'candidates': candidates(agent.assessments, layers),
+            'parked': parked(agent.assessments, layers),
+            'skipped': skipped(agent.assessments, layers),
             'readers_done': readers_done(agent)}

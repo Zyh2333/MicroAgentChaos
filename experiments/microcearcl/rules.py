@@ -126,9 +126,22 @@ def controls(layer):
     return tuple(rule_id(layer, key) for key in CONTROL_KEYS)
 
 
-def rule_lookup():
+def rule_lookup(rules=None):
     return {rule_id(layer, key): {"layer": layer, "key": key, "description": text}
-            for layer in LAYERS for key, text in zip(KEYS, RULES[layer])}
+            for layer, texts in (RULES if rules is None else rules).items()
+            for key, text in zip(KEYS, texts)}
+
+
+SERVICE_RULES = (
+    "该服务自身的 CPU、内存或其他资源指标相对可比窗口出现持续偏移。",
+    "该服务的成功率、调用量或时延出现局部变化，且对照服务或前序窗口支持异常判断。",
+    "调用追踪将耗时或失败定位到该服务的处理端，或与该服务直接相邻的传输边。",
+    "异常时序和调用方向支持该服务解释其他服务的症状，并有独立观测交叉印证。",
+    "如果该服务是根因，应观测到该服务自身或相邻链路的异常先于或解释传播症状，"
+    "而不是完全由其他服务或整体现象解释。覆盖不足时记为 unknown。",
+    "在可比较负载、时间窗口和采样覆盖下，对照该服务的较早观测或同类实例。",
+    "比较上下游同窗口的服务处理、传输和失败观测，分辨局部故障与传播。",
+)
 
 
 def matrix():

@@ -1,6 +1,5 @@
 """Browse log files in physical line order; no semantic selection or ranking."""
 from ..core import reference
-from ..utils.background_noise import policy
 from ..utils.native_data import epoch, log_identity
 
 NAME = 'read_logs'
@@ -18,14 +17,10 @@ def _slice(sample, path, start_line, quota):
         for line_no, line in enumerate(handle, 1):
             if line_no < start_line:
                 continue
-            text = policy(sample).text(line, service=name, channel='logs',
-                ref={'file': relative, 'line': line_no})
-            if line.strip() and not text.strip():
-                continue
             if len(rows) >= quota:
                 cursor = {'file': relative, 'start_line': line_no}
                 break
-            text = text.rstrip('\r\n')
+            text = line.rstrip('\r\n')
             stamp = epoch(text.split(maxsplit=1)[0]) if text.strip() else None
             rows.append({'service': name, 'pod': pod, 'timestamp': stamp,
                          'text': text, 'ref': reference(relative, line_no)})

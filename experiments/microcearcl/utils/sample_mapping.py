@@ -10,6 +10,7 @@ def sample_metadata(case):
             "sample_path_absolute": str(case.path.resolve()),
             "topology_mode": case.topology_mode, "fault_mode": case.fault_mode, "load": case.load,
             "fault_type": case.label.get("fault_type"),
+            **({"namespace": case.namespace, "application": case.application} if case.namespace else {}),
             "artifact": f"{key}.json", "conversation_jsonl": f"{key}.conversation.jsonl",
             "conversation_log": f"{key}.conversation.log"}
 

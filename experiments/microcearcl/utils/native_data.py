@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 import re
 
 from ..core import number, reference
-from .background_noise import policy
 
 
 def epoch(value):
@@ -30,6 +29,8 @@ def log_identity(file):
 
 
 def services(sample):
+    if sample.metric_trace_only:
+        return sorted(set(sample.cache.get('services', [])))
     return sorted(set(sample.cache.get('services', [])) |
                   {log_identity(f)[0] for f in sample.ns('log').glob('*.log')})
 
@@ -56,9 +57,5 @@ def logs(sample, service=None, start=None, end=None):
                     continue
                 if upper is not None and (stamp is None or stamp >= upper):
                     continue
-                text = policy(sample).text(line, service=name, channel='runtime_logs',
-                    ref={'file': relative, 'line': line_no})
-                if line.strip() and not text.strip():
-                    continue
                 yield {'service': name, 'pod': pod, 'timestamp': stamp,
-                       'text': text.rstrip('\r\n'), 'ref': reference(relative, line_no)}
+                       'text': line.rstrip('\r\n'), 'ref': reference(relative, line_no)}

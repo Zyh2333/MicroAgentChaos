@@ -2,7 +2,6 @@
 import json
 from ..core import reference
 from ..utils.native_data import epoch
-from ..utils.background_noise import policy
 
 NAME = 'read_runtime_events'
 DESCRIPTION = '按行读取采集器 observations/events.jsonl 原始 JSON 记录，保留字段与来源；不从日志推断事件或分类。'
@@ -25,9 +24,6 @@ def run(sample):
                     sample.warn(f'observations/events.jsonl:{line_no}: invalid JSON')
                     continue
                 if not sample.in_window(epoch(data.get('timestamp')) if isinstance(data, dict) else None):
-                    continue
-                if isinstance(data, dict) and policy(sample).event(data, data, channel='telemetry_events',
-                        ref=reference('observations/events.jsonl', line_no)):
                     continue
                 rows.append({'data': data, 'ref': reference('observations/events.jsonl', line_no)})
     sample.cache[NAME] = rows

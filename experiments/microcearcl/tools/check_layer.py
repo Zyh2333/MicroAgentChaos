@@ -1,5 +1,4 @@
 """Generic layer review; the layer comes from the declarative registry."""
-from ..rules import LAYERS
 from ..utils.check_observations import PARAMETERS, check
 
 NAME = 'check_layer'
@@ -9,6 +8,6 @@ PARAMETERS = {**PARAMETERS, 'layer': {'type': 'string'}}
 
 def review(registry, arguments, stage):
     layer = arguments.get('layer')
-    if layer not in LAYERS:
+    if layer not in registry.layers:
         raise ValueError('layer 必须来自规则注册表')
     return check(registry, layer, arguments, stage)

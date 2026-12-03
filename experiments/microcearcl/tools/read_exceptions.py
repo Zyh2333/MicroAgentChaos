@@ -1,4 +1,6 @@
 """Read exception records verbatim; never interpret their business meaning."""
+import re
+
 from .search_logs import collect
 
 NAME = 'read_exceptions'
@@ -7,10 +9,17 @@ PARAMETERS = {'service': {'type': 'string'}, 'start': {'type': 'number'}, 'end':
               'offset': {'type': 'integer', 'minimum': 0},
               'context': {'type': 'integer', 'minimum': 0, 'maximum': 3}}
 
+EXCEPT_CLAUSE = re.compile(r'^\s*except\b')
+
 
 def is_exception(record):
     """Recognize logging/Python record structure, not fault-specific words or fields."""
     text = record['text']
+    if record.get('timestamp') is not None:
+        parts = text.split(maxsplit=1)
+        text = parts[1] if len(parts) > 1 else ''
+    if EXCEPT_CLAUSE.match(text):
+        return False
     if 'Traceback (most recent call last):' in text:
         return True
     for word in text.split()[:12]:

@@ -13,6 +13,7 @@ import yaml
 
 
 PLANNER = "agent-network-planner"
+MAR_MINECRAFT = "agent-network-marble-minecraft"
 ZONE_LABEL = "agent-network.io/zone"
 TASK_FILES = {
     "agent_faults_MDOC": ("locustfile.py",),
@@ -77,16 +78,22 @@ def choose_services(folder: str, available: set[str], target: str, count: int = 
                     rng: random.Random | None = None) -> list[str]:
     if folder not in TASK_FILES:
         raise ValueError(f"unexpected manifest directory: {folder}")
+    cloud_only = {MAR_MINECRAFT} if folder == "agent_faults_MAR" else set()
+    available = available - cloud_only
     if count < 1 or count > len(available):
         raise ValueError(f"EDGE_SERVICE_SAMPLE_COUNT must be within 1..{len(available)} edge services")
     base = target.removesuffix("-edge")
-    if base not in {PLANNER, "common"} and base not in available:
+    if base in cloud_only and target.endswith("-edge"):
+        raise ValueError(f"{base} is a cloud-only singleton in MAR")
+    if base not in {PLANNER, "common"} | cloud_only and base not in available:
         raise ValueError(f"target has no edge Deployment: {target}")
     override = os.environ.get("EDGE_SERVICES", "").strip()
     if override:
         chosen = [name.removesuffix("-edge") for name in re.split(r"[\s,]+", override)]
         if len(chosen) != count or len(set(chosen)) != count:
             raise ValueError(f"EDGE_SERVICES must list exactly {count} distinct non-planner services")
+        if cloud_only.intersection(chosen):
+            raise ValueError(f"EDGE_SERVICES cannot include {MAR_MINECRAFT}, a cloud-only singleton in MAR")
         if set(chosen) - available:
             raise ValueError(f"EDGE_SERVICES contains unknown/non-edge services: {sorted(set(chosen) - available)}")
         if base in available and base not in chosen:

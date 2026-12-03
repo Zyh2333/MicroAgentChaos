@@ -20,7 +20,7 @@ from math import comb
 from random import Random
 
 from .propositions import assess
-from .schema import Relation
+from .schema import PropositionState, Relation
 from .view import (DEFAULT_MAX_PROPOSITIONS, EVIDENCE_ROLES, evaluate_propositions,
                    independent_adjacency, independent_candidates, producer_label,
                    support_representatives)
@@ -28,6 +28,7 @@ from .view import (DEFAULT_MAX_PROPOSITIONS, EVIDENCE_ROLES, evaluate_propositio
 ACTIVE = "ACTIVE"
 DORMANT = "DORMANT"
 ARCHIVED = "ARCHIVED"
+REFUTED = PropositionState.REFUTED.value
 DEFAULT_COMBINATION_SIZE = 2
 DEFAULT_MAX_COMBINATIONS = 20000
 
@@ -82,7 +83,12 @@ def _decision_signature(propositions):
 
 
 def _decision_test(propositions, graph):
-    """Compare only affected layers and cache repeated removals of their citations."""
+    """Compare only the rules whose citations a removal actually touches.
+
+    ``assess`` derives each rule's state from that rule's own claim group, so a
+    removal can only change the signature of rules citing a removed id; the
+    untouched rules keep their baseline verdicts.
+    """
     by_layer = defaultdict(list)
     for p in propositions:
         by_layer[p.layer].extend(p.claims)
@@ -95,17 +101,31 @@ def _decision_test(propositions, graph):
 
     baseline = {layer: _decision_signature(assess(graph, claims, indep))
                 for layer, claims in by_layer.items()}
-    references = {layer: {i for claim in claims for i in claim.evidence_ids + claim.control_ids}
-                  for layer, claims in by_layer.items()}
+    # evidence id -> the layer's claims citing it, so a removal re-assesses only
+    # those claims instead of the whole (possibly hundreds of claims) layer.
+    cited_by = {layer: defaultdict(list) for layer in by_layer}
+    for layer, claims in by_layer.items():
+        for claim in claims:
+            for evidence_id in set(claim.evidence_ids) | set(claim.control_ids):
+                cited_by[layer][evidence_id].append(claim)
+    references = {layer: set(index) for layer, index in cited_by.items()}
 
     @lru_cache(maxsize=None)
     def layer_changed(layer, removed):
+        touched = {}
+        for evidence_id in removed:
+            for claim in cited_by[layer].get(evidence_id, ()):
+                touched[id(claim)] = claim  # one entry per claim, not per citation
         filtered = [replace(claim, evidence_ids=[i for i in claim.evidence_ids if i not in removed],
                             control_ids=[i for i in claim.control_ids if i not in removed])
-                    for claim in by_layer[layer]]
-        states, vetoes = _decision_signature(assess(graph, filtered, indep))
+                    for claim in touched.values()]
         old_states, old_vetoes = baseline[layer]
-        return states != old_states or bool(old_vetoes - vetoes)
+        for proposition in assess(graph, filtered, indep):
+            if old_states.get(proposition.rule) != proposition.state:
+                return True
+            if proposition.rule in old_vetoes and proposition.state != REFUTED:
+                return True
+        return False
 
     def changed(removed):
         for layer, ids in references.items():

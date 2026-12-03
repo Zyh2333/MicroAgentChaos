@@ -7,11 +7,12 @@ from .native_data import services
 READERS = ('read_metrics', 'read_logs', 'read_execution_graph', 'read_runtime_events',
            'search_logs', 'log_census', 'compare_presence', 'inspect_graph', 'read_topology',
            'analyze_latency', 'read_exceptions')
+SERVICE_READERS = ('read_metrics', 'read_metric_series', 'analyze_latency', 'read_traces')
 EXPLORERS = tuple(name for name in READERS if name != 'read_metrics')
 
 
 def read(sample, name, service=None, limit=12, **arguments):
-    if name not in READERS:
+    if name not in READERS and name not in SERVICE_READERS:
         raise ValueError('未知数据读取函数')
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('limit 必须是 1–100 整数')

@@ -13,7 +13,7 @@ sink is observational: it cannot alter a decision.
 """
 from collections import Counter
 
-from experiments.evidence_assoc.adapters import (TopologyIndex, claims_from_diagnosis,
+from experiments.evidence_assoc.adapters import (ServiceGraph, TopologyIndex, claims_from_diagnosis,
                                                  claims_from_layers, observations_from_evidence,
                                                  service_graph_from_sample)
 from experiments.evidence_assoc.associate import Associator
@@ -48,6 +48,13 @@ class EvidenceGraphBridge:
             self.associator.graph.observe(self._graph_event)
 
     def _topology(self):
+        if self.sample.metric_trace_only:
+            traces = self.sample.cache.get("read_traces")
+            if traces is None:
+                return None
+            _, _, edges = traces
+            graph = ServiceGraph(edges, vocabulary=self.vocabulary)
+            return TopologyIndex(graph) if graph.size else None
         try:
             graph = service_graph_from_sample(self.sample.path, self.vocabulary)
         except Exception:
@@ -79,6 +86,8 @@ class EvidenceGraphBridge:
 
     def sync(self, evidence, tool=None):
         """Ingest evidence records registered since the last sync."""
+        if self.sample.metric_trace_only and tool == "read_traces" and self.associator.topology is None:
+            self.associator.topology = self._topology()
         self.last_fresh_ids = []
         fresh = {}
         for evidence_id, fact in (evidence or {}).items():

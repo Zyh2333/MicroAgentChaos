@@ -9,8 +9,8 @@ vetoed layer.  Support is trivalent, mirroring CF: ``present`` (R evidence),
 """
 from copy import deepcopy
 
-from ..rules import LAYERS, controls, counterfactuals, predictions
-from ..registry import LAYER_TO_TOOL
+from ..rules import controls, counterfactuals, predictions
+from .worklist import layers_for
 from .evidence_ids import reviewed_for
 from .observation_evidence import raw_fact
 
@@ -168,7 +168,7 @@ def _merge_support(prior_state, entries, explicit, prior_entries, provided):
 
 def run(agent, args):
     layer = args['layer']
-    if layer not in LAYERS:
+    if layer not in layers_for(agent):
         raise ValueError('未知故障域')
     prior = deepcopy(agent.assessments.get(layer) or blank(layer))
     if prior.get('state') in ('excluded', 'skipped'):
@@ -176,7 +176,7 @@ def run(agent, args):
                 'candidates': agent._candidates()}
     reviews, reviewed, reviewed_rules = reviewed_for(agent, layer)
     if not reviews:
-        raise ValueError('先调用 submit_layer 提交该层（或先用 ' + LAYER_TO_TOOL[layer] + ' 复核）')
+        raise ValueError('先调用 submit_layer 提交该层（或先用 check_layer 复核）')
 
     provided = 'support' in args
     support = _entries(args.get('support', []), 'support') if provided else []

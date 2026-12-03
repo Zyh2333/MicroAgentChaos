@@ -1,5 +1,5 @@
 """Check evidence availability for a layer hypothesis without classifying log text."""
-from ..rules import LAYERS, counterfactuals, predictions, rule_lookup
+from ..rules import counterfactuals, predictions
 from .evidence_ids import OBSERVATION, expand, records_for
 from .observation_evidence import raw_fact
 
@@ -49,7 +49,7 @@ def _rows(registry, ids, stage, field='evidence_ids'):
 
 
 def check(registry, layer, args, stage):
-    if layer not in LAYERS:
+    if layer not in registry.layers:
         raise ValueError('未知故障域')
     rules = args.get('rule_ids', [])
     cf_rules = args.get('cf_rule_ids', [])
@@ -83,7 +83,7 @@ def check(registry, layer, args, stage):
         gaps.append('CF 证据缺少匹配对照')
     if cf_evidence and not cf_coverage:
         gaps.append('CF 证据缺少覆盖引用；absent 只能记为 unknown')
-    lookup = rule_lookup()
+    lookup = registry.rules
     result = {'layer': layer, 'stage': stage, 'hypothesis': args.get('hypothesis'),
         'expectation': args.get('expectation'),
         'rules': [{'id': rid, 'description': lookup[rid]['description']} for rid in rules],

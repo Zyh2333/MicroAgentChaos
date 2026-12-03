@@ -1,7 +1,7 @@
 """Internal workflow utility: finish_diagnosis."""
 import json
 
-from ..rules import BOUNDARY_TYPES, LAYERS, TYPES
+from ..rules import BOUNDARY_TYPES, TYPES
 from . import worklist
 from .observation_evidence import raw_fact
 
@@ -25,13 +25,14 @@ def _evidence_stage(registry, eid):
 
 
 def _layer_sets(agent):
-    records = {layer: (agent.assessments.get(layer) or {}) for layer in LAYERS}
-    states = {layer: records[layer].get('state', 'unassessed') for layer in LAYERS}
-    candidates = worklist.candidates(agent.assessments)
-    excluded = [layer for layer in LAYERS if states[layer] == 'excluded']
-    unsupported = [layer for layer in LAYERS if states[layer] == 'unsupported']
-    parked = [layer for layer in LAYERS if records[layer].get('parked')]
-    skipped = [layer for layer in LAYERS if states[layer] == 'skipped']
+    layers = worklist.layers_for(agent)
+    records = {layer: (agent.assessments.get(layer) or {}) for layer in layers}
+    states = {layer: records[layer].get('state', 'unassessed') for layer in layers}
+    candidates = worklist.candidates(agent.assessments, layers)
+    excluded = [layer for layer in layers if states[layer] == 'excluded']
+    unsupported = [layer for layer in layers if states[layer] == 'unsupported']
+    parked = [layer for layer in layers if records[layer].get('parked')]
+    skipped = [layer for layer in layers if states[layer] == 'skipped']
     return candidates, excluded, unsupported, states, parked, skipped
 
 
@@ -70,22 +71,24 @@ def _ranking_basis(agent, args, candidates):
 def run(agent, args):
     errors, validated = [], []
     candidates, excluded, unsupported, states, parked, skipped = _layer_sets(agent)
-    order = args.get('layer_order')
+    order_field = getattr(agent.registry, 'order_field', 'layer_order')
+    types = getattr(agent.registry, 'types', TYPES)
+    order = args.get(order_field)
     if not isinstance(order, list) or any(not isinstance(x, str) for x in order):
-        errors.append(_error('layer_order_type', 'layer_order 必须为层名数组',
-                             field='layer_order', candidates=candidates))
+        errors.append(_error(f'{order_field}_type', f'{order_field} 必须为名称数组',
+                             field=order_field, candidates=candidates))
         order = []
     elif len(set(order)) != len(order):
-        errors.append(_error('layer_order_duplicate', 'layer_order 不能包含重复层',
-                             field='layer_order', layer_order=order))
+        errors.append(_error(f'{order_field}_duplicate', f'{order_field} 不能包含重复项',
+                             field=order_field, **{order_field: order}))
     not_candidate = [x for x in order if x not in candidates]
     if not_candidate:
         errors.append(_error(
-            'layer_order_not_candidate', 'layer_order 只能包含有支持的 candidate 层',
-            field='layer_order', layers=not_candidate, candidates=candidates,
+            f'{order_field}_not_candidate', f'{order_field} 只能包含有支持的候选',
+            field=order_field, layers=not_candidate, candidates=candidates,
             excluded_layers=excluded, unsupported_layers=unsupported, parked_layers=parked))
 
-    diagnoses = args.get('diagnoses')
+    diagnoses = args.get('diagnoses', [] if order_field == 'service_order' else None)
     if not isinstance(diagnoses, list):
         errors.append(_error('diagnoses_type', 'diagnoses 必须为数组', field='diagnoses'))
         diagnoses = []
@@ -104,9 +107,9 @@ def run(agent, args):
         elif layer not in order:
             errors.append(_error('diagnosis_layer_order', '诊断层必须出现在 layer_order 中',
                                  candidates=candidates, layer_order=order, **prefix))
-        if not isinstance(kind, str) or kind not in TYPES.get(layer, ()):
+        if not isinstance(kind, str) or kind not in types.get(layer, ()):
             errors.append(_error('diagnosis_type_unknown', '类型必须来自该候选层的已知类型',
-                                 allowed_types=list(TYPES.get(layer, ())), **prefix))
+                                 allowed_types=list(types.get(layer, ())), **prefix))
         if key in seen:
             errors.append(_error('diagnosis_duplicate', '同一 layer/fault_type 不能重复', **prefix))
         seen.add(key)
@@ -189,7 +192,7 @@ def run(agent, args):
         reason = _unexplained_reason(states)
     elif not order:
         reason = 'CandidatesUnranked'
-    agent.final = {"layer_order": order, "diagnoses": validated,
+    agent.final = {order_field: order, "diagnoses": validated,
                    "fault_order": [f"{d['layer'].lower()}_{d['fault_type']}" for d in diagnoses],
                    "ranking_basis": basis,
                    "explanation": args.get("explanation"),
@@ -208,9 +211,12 @@ def salvage(agent, payload):
     diagnoses that cite Stage-2 records and have an explanation.  The termination
     stays round_budget_exhausted; `salvaged` marks the relaxed validation.
     """
+    order_field = getattr(agent.registry, 'order_field', 'layer_order')
+    layers = worklist.layers_for(agent)
+    types = getattr(agent.registry, 'types', TYPES)
     order = []
-    for layer in payload.get('layer_order') or []:
-        if isinstance(layer, str) and layer in LAYERS and layer not in order:
+    for layer in payload.get(order_field) or []:
+        if isinstance(layer, str) and layer in layers and layer not in order:
             order.append(layer)
     validated, seen = [], set()
     for diagnosis in payload.get('diagnoses') or []:
@@ -218,7 +224,7 @@ def salvage(agent, payload):
             continue
         layer, kind = diagnosis.get('layer'), diagnosis.get('fault_type')
         key = f'{layer}/{kind}'
-        if layer not in order or kind not in TYPES.get(layer, ()) or key in seen:
+        if layer not in order or kind not in types.get(layer, ()) or key in seen:
             continue
         ids = diagnosis.get('evidence_ids')
         if not isinstance(ids, list) or not ids or any(not isinstance(eid, str) for eid in ids):
@@ -231,7 +237,7 @@ def salvage(agent, payload):
             continue
         seen.add(key)
         validated.append({**diagnosis, 'basis': 'llm_inference', 'validation': 'provenance_only'})
-    return {"layer_order": order, "diagnoses": validated,
+    return {order_field: order, "diagnoses": validated,
             "fault_order": [f"{d['layer'].lower()}_{d['fault_type']}" for d in validated],
             "explanation": payload.get('explanation'),
             "diagnostic_status": "Partial" if order or validated else "Unexplained",

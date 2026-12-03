@@ -35,13 +35,6 @@ def run(sample):
                         for key, v in values.items()}}
     result = {"files": files, "diagnostic_role": "context_only",
               "note": "CSV 单位未自动推断；同窗口/负载/任务对照需调用方验证。"}
-    if sample.mask_csv_gen_auth:
-        from ..utils.background_noise import csv_service
-        for data in files.values():
-            for column, summary in data['columns'].items():
-                if csv_service(column.split('&')[0]):
-                    summary['background_contaminated'] = True
-                    summary['note'] = '已知 csv-gen 数据污染；保留原值，不能单独用于归因。'
     # The three primary KPI frames are loaded by the shared MicroARCL reader.
     if all(sample.ns("metrics").joinpath(n).is_file() for n in
            ("success_rate.csv", "latency.csv", "svc_qps.csv")):

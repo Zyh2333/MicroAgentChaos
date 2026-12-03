@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 from .extract import producers
 from .schema import Relation
+from .semantic_order import independent_display_score
 
 DEFAULT_MAX_PROPOSITIONS = 12
 DEFAULT_MAX_RECORDS = 6
@@ -186,13 +187,14 @@ def _text_hints(observation):
     return hints
 
 
-def independent_candidates(proposition, graph, adjacency):
+def independent_candidates(proposition, graph, adjacency, *, display_score=None):
     """INDEPENDENT neighbours that share a semantic anchor with the support.
 
     An INDEPENDENT edge means "a different producer, not the same execution";
     it does not mean "about the same thing".  Without a shared text entity or
     template the neighbour would be an unrelated record, so it is omitted.
-    Returns ``(confidence, observation)`` ordered by confidence then id.
+    Returns ``(score, observation)`` ordered by score then id. The semantic
+    view can use the best display score across edges to the same candidate.
     """
     support_ids = set(proposition.evidence_ids)
     support_hints = set()
@@ -205,18 +207,21 @@ def independent_candidates(proposition, graph, adjacency):
     found = {}
     for evidence_id in support_ids:
         for other, confidence in adjacency.get(evidence_id, ()):
-            if other in support_ids or other in found:
+            if other in support_ids or (display_score is None and other in found):
                 continue
             observation = graph.observations.get(other)
             if observation is None or not (_text_hints(observation) & support_hints):
                 continue
-            found[other] = (confidence, observation)
+            score = (confidence if display_score is None
+                     else display_score(evidence_id, other, confidence))
+            if other not in found or score > found[other][0]:
+                found[other] = (score, observation)
     return sorted(found.values(), key=lambda item: (-item[0], item[1].id))
 
 
 def _independent_records(proposition, graph, adjacency, bundle_labels,
-                         max_independent, summary_chars):
-    order = independent_candidates(proposition, graph, adjacency)
+                         max_independent, summary_chars, display_score):
+    order = independent_candidates(proposition, graph, adjacency, display_score=display_score)
     return [_record(observation, "independent",
                     bundle_labels.get(graph.bundle_of(observation.id)), summary_chars)
             for _, observation in order[:max_independent]]
@@ -442,6 +447,8 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
     ordered_roots = sorted(bundle_sizes, key=lambda root: (-bundle_sizes[root], root))
     bundle_labels = {root: f"B{index}" for index, root in enumerate(ordered_roots, 1)}
     adjacency = independent_adjacency(graph) if selection is None else None
+    display_score = (independent_display_score(graph)
+                     if selection is None and graph.corpus is not None else None)
     rule_text = rule_text or {}
 
     evidence = {}
@@ -466,7 +473,7 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
                 proposition, graph, class_sizes, bundle_sizes, bundle_labels,
                 max_records, summary_chars)
             independent = _independent_records(
-                proposition, graph, adjacency, bundle_labels, max_independent, summary_chars)
+                proposition, graph, adjacency, bundle_labels, max_independent, summary_chars, display_score)
             references = {"support": support, "independent": independent}
             reading = _reading(proposition, support, duplicates, independent)
         else:

@@ -4,7 +4,6 @@ import math
 from statistics import median
 
 from ..core import reference
-from ..utils.background_noise import csv_service
 from ..utils.native_data import epoch
 
 NAME = 'analyze_latency'
@@ -72,7 +71,6 @@ def run(sample):
             'n': len(points), 'missing': missing.get(name, 0), 'cadence_seconds': cadence,
             'min': min(p['value'] for p in points), 'median': median(p['value'] for p in points),
             'max': max(p['value'] for p in points), 'first': points[0]['timestamp'], 'last': points[-1]['timestamp'],
-            'background_contaminated': sample.mask_csv_gen_auth and csv_service(service),
             'changes': changes})
     result = {'series': summaries, 'unit': 'native CSV units (not assumed to be milliseconds)',
               'method': 'preceding 4–12 points, median/MAD; 3 consecutive points exceed max(3 robust sigma, 25% baseline)',

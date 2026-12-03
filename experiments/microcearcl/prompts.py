@@ -1,5 +1,5 @@
 
-from .rules import contract, type_contract
+from .rules import KEYS, SERVICE_RULES, contract, type_contract
 
 
 ROLE = """你是一个面向微服务系统的多层级根因分析（RCA）Agent，
@@ -109,11 +109,12 @@ def _compose(section=""):
 
 SYSTEM = _compose()
 GRAPH_SYSTEM = _compose(GRAPH_STATE_SECTION)
-GRAPH_CONTRIBUTION_SYSTEM = _compose(GRAPH_STATE_SECTION + """
+CONTRIBUTION_SECTION = """
 - 在 contribution 视图中，support、related、independent 列出证据 ID，正文和元数据在 graph.evidence[id]。overview 中的 id 也引用这张表。
 - support 是该命题的已引用记录，是否支持必要性签名以 cf 状态为准。
 - related 是与该命题的引用同包的关联记录，用于查看执行链。
-- independent 是可用于核对该命题的独立观测。""")
+- independent 是可用于核对该命题的独立观测。"""
+GRAPH_CONTRIBUTION_SYSTEM = _compose(GRAPH_STATE_SECTION + CONTRIBUTION_SECTION)
 SYSTEM_WITH_EVIDENCE_GRAPH = _compose(EVIDENCE_GRAPH_SECTION)
 
 
@@ -133,3 +134,24 @@ graph.hypotheses.pairs 按重叠率从高到低排列。
 - shared_evidence 列出双方共有的证据 ID，含经所支持命题引用的证据，等价观测合并后最多列 4 个。
 - unique_evidence 按假设 ID 列出各自子图独有的证据 ID，每侧最多 4 个。
 对照共有与独有证据，选择能区分两种解释的查询。"""
+
+
+def service_system(state_view=None, evidence_graph=False, m3=False):
+    instructions = """你负责定位传统云边微服务的故障服务。只使用所选命名空间的指标和调用追踪。
+Stage 1 先调用 read_metrics 和 read_traces，随后可用 read_metric_series、analyze_latency 补查时序，
+用 read_evidence 回读记录。比较资源和 KPI 的变化，并沿调用方向区分传播症状和故障起点。
+以服务为候选对象。submit_layer 的 layer 以及状态中 layer、candidate_layers 等字段均指服务名。
+用 submit_layer 提交单个服务的 R 支持、CF 反事实和 C 对照；规则 ID 为 服务名-R1、服务名-CF1 等。
+支持结论必须引用真实观测。证据不足用 support_state=unknown 或 CF=unknown。判定 CF=absent 需要覆盖与匹配对照。
+已评估服务的必需项关闭后，可用 stage1_complete 跳过剩余未评估服务；否则需完成剩余必需项。
+Stage 2 只在保留的候选服务中排序。用 submit_diagnosis 或 JSON 提交 service_order，
+可在 ranking_basis.control_evidence_ids 引用匹配对照，并在 explanation 说明依据和不确定性。
+没有足够证据时提交空排名。"""
+    rules = "\n".join(f"{key.upper()} {text}" for key, text in zip(KEYS, SERVICE_RULES))
+    graph = GRAPH_STATE_SECTION if state_view else EVIDENCE_GRAPH_SECTION if evidence_graph else ""
+    if state_view == "contribution":
+        graph += CONTRIBUTION_SECTION
+    hypothesis = (HYPOTHESIS_SECTION.replace("不同故障类型", "不同故障服务")
+                  .replace("规则 ID，如 F1-R1，或 层:类型，如 F1:slow", "规则 ID，如 frontend-R1")
+                  if m3 else "")
+    return "\n\n".join(part for part in (instructions, rules, graph, hypothesis) if part)

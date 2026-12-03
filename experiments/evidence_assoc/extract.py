@@ -64,6 +64,8 @@ ID_SHAPE = re.compile(r"[A-Za-z0-9_\-]{6,128}")
 DERIVATION_BY_TOOL = {
     "log_census": AGGREGATE,
     "read_metrics": AGGREGATE,
+    "read_metric_series": DIRECT,
+    "read_traces": AGGREGATE,
     "analyze_latency": AGGREGATE,
     "compare_presence": COMPARISON,
     "read_topology": METADATA,

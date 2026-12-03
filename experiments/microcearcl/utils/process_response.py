@@ -8,7 +8,7 @@ from copy import deepcopy
 
 from . import verify_counterfactual, assess_layer, finish_layer_stage, finish_diagnosis, worklist
 from .evidence_ids import expand, reviewed_for
-from ..rules import LAYERS, predictions
+from ..rules import predictions
 
 ENTRY_FIELDS = (("support", "support"), ("contradictions", "contradiction"), ("controls", "control"))
 
@@ -26,8 +26,9 @@ def _normalize(agent, assessment):
                                  or '按当前层规则复核')
     assessment['explanation'] = (assessment.get('explanation') or prior.get('explanation')
                                  or '增量提交；依据见所引用记录')
-    reviews, reviewed, _ = reviewed_for(agent, layer) if layer in LAYERS else (None, set(), set())
-    if layer in LAYERS and not reviews:
+    known = layer in worklist.layers_for(agent)
+    reviews, reviewed, _ = reviewed_for(agent, layer) if known else (None, set(), set())
+    if known and not reviews:
         raise ValueError('先调用 submit_layer 提交该层（内部会完成来源核验）')
     expanded = {}
     for field in ('support', 'contradictions', 'controls'):
@@ -100,7 +101,7 @@ def _verify_cf(agent, assessment):
 
 def _verify_support_coverage(agent, assessment):
     layer = assessment.get("layer")
-    rule = predictions(layer)[0] if layer in LAYERS else None
+    rule = predictions(layer)[0] if layer in worklist.layers_for(agent) else None
     for eid in assessment.get("support_coverage_ids") or []:
         result = verify_counterfactual.run(agent, {
             "layer": layer, "role": "coverage", "evidence_id": eid, "rule_id": rule,
@@ -146,6 +147,7 @@ def run(agent, payload):
     if "stage1_complete" in payload and not isinstance(payload["stage1_complete"], bool):
         raise ValueError("stage1_complete 必须为布尔值")
     complete = payload.get("stage1_complete") is True
+    layers = worklist.layers_for(agent)
     snapshot = deepcopy(agent.assessments), set(agent.verified), agent.stage
     before = deepcopy(agent.assessments)
     updates, errors, seen = [], [], set()
@@ -184,22 +186,22 @@ def run(agent, payload):
             raise finish_diagnosis.ValidationErrors(errors)
         result = {"assessments": [_compact(update) for update in updates],
                   "stage": agent.stage, "candidates": agent._candidates(),
-                  "strict_candidates": worklist.candidates(agent.assessments),
+                  "strict_candidates": worklist.candidates(agent.assessments, layers),
                   "worklist": worklist.summary(agent),
                   "ledger": _ledger(agent),
                   "cite_index": _cite_index(agent),
-                  "pruning": worklist.effects(before, agent.assessments)}
+                  "pruning": worklist.effects(before, agent.assessments, layers)}
         if worklist.ready(agent, complete=complete):
             result["transition"] = finish_layer_stage.run(agent, {"complete": complete})
             result["stage"] = agent.stage
             result["candidates"] = agent._candidates()
             result["worklist"] = worklist.summary(agent)
-            result["next"] = "已进入 Stage 2：只在 strict_candidates 内排序和细分类"
+            result["next"] = "已进入 Stage 2：" + result["transition"]["next"]
         else:
             remaining = result["worklist"]["required"]
             if not remaining and not result["worklist"]["readers_done"]:
-                result["next"] = ("必需项已清空；还需调用 read_metrics、read_logs、"
-                                  "read_execution_graph 才能进入 Stage 2")
+                result["next"] = ("必需项已清空；还需调用 " + "、".join(worklist.readers_for(agent))
+                                  + " 才能进入 Stage 2")
             else:
                 result["next"] = (f"仍有 {len(remaining)} 个必需项；只提交本轮推进的层，"
                                   "已关闭项不需要重复提交")

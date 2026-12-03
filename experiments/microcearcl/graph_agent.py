@@ -31,12 +31,11 @@ from experiments.evidence_assoc.propositions import SUPPORT, assess
 from experiments.evidence_assoc.view import graph_state, summary
 
 from .agent import CounterfactualAgent, _frame
-from .prompts import GRAPH_CONTRIBUTION_SYSTEM, GRAPH_SYSTEM, HYPOTHESIS_SECTION
-from .registry import DIAGNOSES, READERS, SUBMITS, Registry
-from .rules import LAYERS, TYPES, counterfactuals, controls as layer_controls, rule_lookup
+from .prompts import GRAPH_CONTRIBUTION_SYSTEM, GRAPH_SYSTEM, HYPOTHESIS_SECTION, service_system
+from .registry import DIAGNOSES, SUBMITS, Registry
+from .rules import counterfactuals, controls as layer_controls
 from .utils import state_budget as graph_budget
 from .utils import worklist
-from .utils.background_noise import POLICY, policy as background_policy
 from .utils.conversation_log import error_info, timestamp
 from .utils.evidence_graph import EvidenceGraphBridge
 from .utils import finish_layer_stage
@@ -103,10 +102,11 @@ class CounterfactualGraphAgent(CounterfactualAgent):
         promoted = proposition_claims(graph.hypothesis_memory.proposition_evidence) if self.m3 else []
         claims.extend(c for c in promoted if c.layer not in self.assessments or c.layer in open_layers)
         propositions = assess(graph, claims)
-        cf_rules = {layer: list(counterfactuals(layer)) for layer in LAYERS}
-        control_rules = {layer: list(layer_controls(layer)) for layer in LAYERS}
+        layers, rules = self.registry.layers, self.registry.rules
+        cf_rules = {layer: list(counterfactuals(layer)) for layer in layers}
+        control_rules = {layer: list(layer_controls(layer)) for layer in layers}
         ranked = self.activity.ranked_propositions(
-            propositions, rule_text=rule_lookup(), cf_rules=cf_rules,
+            propositions, rule_text=rules, cf_rules=cf_rules,
             control_rules=control_rules)
         memory_view = {}
         protected = set()
@@ -136,7 +136,7 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                 max_combinations=self.m2_max_combinations)
         state = graph_state(
             propositions, graph, self.assessments,
-            rule_text=rule_lookup(), layers=LAYERS, round_no=round_no,
+            rule_text=rules, layers=layers, round_no=round_no,
             cf_rules=cf_rules, control_rules=control_rules,
             selection=selection, include_ids=True)
         state["state_view"] = self.state_view
@@ -259,7 +259,7 @@ class CounterfactualGraphAgent(CounterfactualAgent):
     def _dispatch_graph(self, name, args, allowed=None):
         if self.evidence_graph is not None:
             self.evidence_graph.begin_tool(name)
-        if self.stage == 1 and name in READERS:
+        if self.stage == 1 and name in self.registry.readers:
             prior = self.ledger.redundant(name, args)
             if prior:
                 self.context_stats["redundant_queries"] += 1
@@ -275,7 +275,7 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                 return {"committed": False, "errors": errors,
                         "next": "按 errors 修复后重新提交；不要重复提交同一批引用"}
         result = super()._dispatch(name, args, allowed)
-        if name in READERS:
+        if name in self.registry.readers:
             evidence_id = result.get("evidence_id") if isinstance(result, dict) else None
             self.ledger.add(name, args, evidence_id)
         if name == "submit_layer" and isinstance(result, dict):
@@ -398,8 +398,8 @@ class CounterfactualGraphAgent(CounterfactualAgent):
         self._memory_revision = 0
         if self.m3:
             self._graph().hypothesis_memory = HypothesisMemory()
-            self._m3_rules = set(rule_lookup()) | {f"{layer}:{kind}" for layer, kinds in TYPES.items()
-                                                    for kind in kinds}
+            self._m3_rules = set(self.registry.rules) | {
+                f"{layer}:{kind}" for layer, kinds in self.registry.types.items() for kind in kinds}
         self.ledger = graph_planner.QueryLedger()
         self.activity = ActivityLedger()
         self.projection_log = []
@@ -417,27 +417,18 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                         "request_parameters", "replay_file")
         self.configuration = {**{k: backend_config[k] for k in allowed_keys if k in backend_config},
                               "agent": "graph",
-                              "input_filters": {"mask_csv_gen_auth": sample.mask_csv_gen_auth,
-                                                "policy": POLICY},
                               "max_rounds": self.max_rounds, "max_tool_calls": self.max_tool_calls,
                               "commit_every": self.commit_every,
                               "state_view": self.state_view,
                               "state_budget": self.state_budget, "state_budget_policy": graph_budget.POLICY,
                               "project_transcript": self.project_transcript, "m3": self.m3,
-                              "context_budget": self.context_budget,
-                              "prompt_sha256": hashlib.sha256(self.prompt.encode()).hexdigest()}
+                              "context_budget": self.context_budget}
         if self.state_view == "contribution":
             self.configuration.update(m2_combination_size=self.m2_combination_size,
                                       m2_max_combinations=self.m2_max_combinations)
-        self.messages = [{"role": "system", "content": self.prompt},
-                         {"role": "user", "content": json.dumps({
-                             "request": "由证据图引导，逐步补足证据并提交两阶段诊断。",
-                             "services": sample.cache.get("services", []),
-                             "modalities": {"metrics": sample.ns("metrics").is_dir(),
-                                            "logs": sample.ns("log").is_dir(),
-                                            "execution_graph": sample.ns("graph").is_dir()},
-                             "input_filter": background_policy(sample).report()},
-                             ensure_ascii=False)}]
+        service_level = self.registry.service_level
+        prompt = service_system(state_view=self.state_view, m3=self.m3) if service_level else self.prompt
+        self._initialize_messages(sample, prompt, "由证据图引导，逐步补足证据并提交两阶段诊断。")
         self._message_hasher = hashlib.sha256()
         for message in self.messages:
             self._message_hasher.update(_frame(message))
@@ -475,14 +466,14 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                               "rounds_remaining": self.max_rounds - round_no,
                               "state": self._stage_state(),
                               "graph": state,
-                              "next": "本轮只提供 submit_layer：至少提交一个层（support_state=unknown 也可）。"
-                                      "Stage 1 关闭后，Stage 2 还需要读取新证据和最终提交的轮次。"}
+                              "next": self._checkpoint_instruction()}
                     self._emit("submit_checkpoint", {"round": round_no, "notice": notice})
                 else:
                     tools = self._schemas()
                     allowed = None
                     if not state.get("records"):
-                        next_text = "先读取日志、指标和执行图；之后用 submit_layer 提交已复核的层。"
+                        next_text = ("先读取指标和追踪；之后用 submit_layer 提交已复核的服务。" if service_level
+                                     else "先读取日志、指标和执行图；之后用 submit_layer 提交已复核的层。")
                     elif state.get("overview"):
                         next_text = ("尚无层级判断；根据 overview 的已读证据，"
                                      "用 submit_layer 提交已复核的层。")
@@ -504,7 +495,8 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                     notice = {"round": round_no, "stage": 2,
                               "candidates": self._strict_candidates(),
                               "graph": state,
-                              "next": "只在 candidate_layers 内排序与细分类"}
+                              "next": ("只在候选服务中排序并提交 service_order" if service_level
+                                       else "只在 candidate_layers 内排序与细分类")}
             self._append_message({"role": "user",
                                   "content": json.dumps(notice, ensure_ascii=False)})
             self._emit("state", {"round": round_no, "notice": notice})
@@ -593,7 +585,7 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                                   "next": "按 errors 修复后重新提交；不要重复提交同一批引用"}
                     else:
                         if self.stage == 2 and isinstance(parsed, dict) and isinstance(
-                                parsed.get("layer_order"), list):
+                                parsed.get(self.registry.order_field), list):
                             self.last_stage_two = deepcopy(parsed)
                         submitted_stage = self.stage
                         assessments = parsed.get("assessments", ()) if isinstance(parsed, dict) else ()
@@ -665,7 +657,7 @@ class CounterfactualGraphAgent(CounterfactualAgent):
                               "note": "数据工具失败；此结果不支持排除"}
                     entry.update(status="error", error_type=type(exc).__name__)
                 entry["result"] = output
-                if name in READERS:
+                if name in self.registry.readers:
                     self._call_evidence[call["id"]] = self._evidence_ids_of(output)
                 original = json_size(output)
                 if isinstance(output, dict) and output.get("duplicate_of"):

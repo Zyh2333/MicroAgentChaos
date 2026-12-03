@@ -10,11 +10,11 @@ import results_log
 from agent_rca import _service_rank
 from .agent import CounterfactualAgent
 from .graph_agent import CounterfactualGraphAgent
-from .evaluation import evaluate, projection
+from .evaluation import evaluate, evaluate_services, projection
 from .io import ROOT, TOPOLOGY_MODES, FAULT_MODES, discover, load_sample, truth, write_json
 from .reporting import summarize, write_sublogs
 from .llm import ChatBackend, ReplayBackend
-from .rules import LAYERS
+from .service_io import SERVICE_DATASETS, SERVICE_TOPOLOGY_MODES, discover_services, load_service_sample
 from .utils.conversation_log import ConversationLog, error_info
 from .utils.graph_events import GraphEventLog
 from .utils.sample_mapping import sample_metadata, write_mapping
@@ -31,15 +31,31 @@ def best_rank(order, targets):
 
 def run_batch(args, backend_factory=None):
     dataset = "MARBLEBench" if args.dataset == "MAR" else args.dataset
-    root = Path(args.root) if args.root else ROOT / "benchmark/data" / dataset / "agent_faults/topology_runs"
-    discovered = discover(root, args.topology_modes, args.fault_modes)
+    application = SERVICE_DATASETS.get(dataset)
+    service_level = application is not None
+    data_root = ROOT / "benchmark/data"
+    if service_level:
+        if getattr(args, "topology_file", None):
+            raise ValueError("服务级入口的拓扑来自标签命名空间内的 trace，请省略 --topology-file")
+        root = Path(args.root) if args.root else data_root / "MicroCERCL/abnormal"
+        if (root / application).is_dir():
+            root /= application
+        topology_modes = None if args.topology_modes == list(TOPOLOGY_MODES) else args.topology_modes
+        fault_modes = None if args.fault_modes == list(FAULT_MODES) else args.fault_modes
+        discovered = discover_services(root, application, topology_modes, fault_modes)
+    else:
+        root = Path(args.root) if args.root else data_root / dataset / "agent_faults/topology_runs"
+        discovered = discover(root, args.topology_modes, args.fault_modes)
     if not discovered:
-        raise ValueError("没有可用的带标签 sample；检查 --root、--topology-modes 和 --fault-modes")
-    cases, skipped = select_hit_samples(discovered, getattr(args, 'skip_unhit_samples', True))
+        raise ValueError("没有可用的带标签 sample；检查 --root 和样本筛选参数")
+    skip_unhit = not service_level and getattr(args, 'skip_unhit_samples', True)
+    cases, skipped = (discovered, []) if service_level else select_hit_samples(discovered, skip_unhit)
     output_dataset = "MAR" if dataset == "MARBLEBench" else dataset
     agent_name = getattr(args, "agent", "react")
     graph_agent = agent_name == "graph"
     m3 = getattr(args, "m3", False)
+    dimensions = ("services",) if service_level else ("layers", "types")
+    evaluate_rows = evaluate_services if service_level else evaluate
     if m3 and not graph_agent:
         raise ValueError("--m3 需要 --agent graph")
     variant = {"agent": agent_name}
@@ -49,6 +65,12 @@ def run_batch(args, backend_factory=None):
                    "state_budget": getattr(args, "state_budget", 12000), "state_budget_policy": graph_budget.POLICY}
     if graph_agent and variant["state_budget"] < 2:
         raise ValueError("--state-budget 至少为 2 个字符")
+    if service_level:
+        variant["target"] = "services"
+        variant["evidence_graph"] = graph_agent or getattr(args, "evidence_graph", False)
+        if graph_agent and variant["state_view"] == "contribution":
+            variant.update(m2_combination_size=args.m2_combination_size,
+                           m2_max_combinations=args.m2_max_combinations)
     resume_sources = getattr(args, 'resume_from', None)
     resumed_batch = ResumeBatch(resume_sources, output_dataset) if resume_sources else None
     if resumed_batch and resume_utils.batch_variant(resumed_batch.mapping_path, resumed_batch.mapping) != variant:
@@ -81,19 +103,18 @@ def run_batch(args, backend_factory=None):
     # per sample leaked sockets and memory across long runs.
     backend = factory() if cases else None
     rows = resumed_batch.rows if resumed_batch else []
-    filter_tag = "csv_auth_masked" if args.mask_csv_gen_auth else "unmasked"
-    tag = args.tag or (f"microcearcl_{args.backend}_{args.evidence_mode}_{filter_tag}_"
-                       f"{output_dataset}" + ("_graph" if graph_agent else ""))
+    tag = args.tag or (f"microcearcl_{args.backend}_{args.evidence_mode}_{output_dataset}"
+                       + ("_graph" if graph_agent else ""))
     if not args.tag and graph_agent:
         tag += f"_{variant['state_view']}" + ("_zip" if variant["project_transcript"] else "") + ("_m3" if m3 else "")
     if resumed_batch:
         tag = resumed_batch.tag
+    targets = "service" if service_level else "layer,fault_type"
     headers = [f"MicroCloudEdgeAgentRootCauseLocalization root={root}",
                f"backend={args.backend}; mode={args.evidence_mode}; "
-               f"agent={agent_name}; targets=layer,fault_type",
-               f"mask_csv_gen_auth={args.mask_csv_gen_auth}",
+               f"agent={agent_name}; targets={targets}",
                f"evidence_graph={getattr(args, 'evidence_graph', False) or graph_agent}",
-               "Ground truth is used only after diagnosis; no service-rank metric."]
+               "Ranking labels are used only for evaluation."]
     if graph_agent:
         headers.append(f'graph_variant={variant}')
     if resume_info is not None:
@@ -118,7 +139,7 @@ def run_batch(args, backend_factory=None):
                                      (entry["topology_mode"], entry["fault_mode"]))}
         print(f"Sample mapping: {mapping_path}")
         selection = {'discovered': len(discovered), 'selected': len(cases), 'skipped': len(skipped),
-                     'limit': args.limit, 'skip_unhit_samples': getattr(args, 'skip_unhit_samples', True),
+                     'limit': args.limit, 'skip_unhit_samples': skip_unhit,
                      'resume': resume_info, 'resume_skipped': len(resume_skipped)}
         if resumed_batch:
             selection, skipped = resumed_batch.selection(selection, skipped)
@@ -127,7 +148,7 @@ def run_batch(args, backend_factory=None):
                     'resume_skipped': resume_skipped})
         def save_results():
             rows.sort(key=lambda row: row_order.get(row.get("sample_id"), len(row_order)))
-            metrics = evaluate(rows)
+            metrics = evaluate_rows(rows)
             write_json(out / f"results-{tag}_{ts}.json", {
                 **(resumed_batch.payload if resumed_batch else {}), 'sample_mapping': mapping_relative,
                 'selection': selection, 'skipped_samples': skipped, 'resume_skipped': resume_skipped,
@@ -135,7 +156,7 @@ def run_batch(args, backend_factory=None):
             write_json(out / f"metrics-{tag}_{ts}.json", metrics)
             if resumed_batch:
                 categories = sorted({r["category"] for r in rows})
-                for dimension in ("layers", "types"):
+                for dimension in dimensions:
                     write_sublogs(out, ts, tag + "_" + dimension,
                                   projection(rows, dimension), categories=categories,
                                   groups=report_groups)
@@ -147,9 +168,10 @@ def run_batch(args, backend_factory=None):
         for item in resume_skipped:
             print(f"[resume-skip] {item['case']}: {item['reason']}")
         for case, identity in zip(cases, identities):
-            gt_layers, gt_types = truth(case.label)
+            gt_layers, gt_types = ([], []) if service_level else truth(case.label)
+            gt = case.label["service"] if service_level else ",".join(gt_layers)
             results_log.sample_banner(f"{case.topology_mode}/{case.fault_mode}", case.name,
-                                      ",".join(gt_layers), case.label.get("fault_type", ""))
+                                      gt, case.label.get("fault_type", ""))
             started = time.perf_counter()
             artifact = mapping_path.parent / identity["artifact"]
             if resumed_batch:
@@ -159,9 +181,11 @@ def run_batch(args, backend_factory=None):
             conversation = ConversationLog(artifact)
             graph_events = GraphEventLog(artifact)
             result, error = {}, None
+            read_seconds = None
             try:
-                sample = load_sample(case.path, args.baseline, args.evidence_mode,
-                    mask_csv_gen_auth=args.mask_csv_gen_auth, topology_file=getattr(args, 'topology_file', None))
+                sample = (load_service_sample(case.path, case.namespace, args.baseline) if service_level else
+                          load_sample(case.path, args.baseline, args.evidence_mode,
+                                      topology_file=getattr(args, 'topology_file', None)))
                 read_seconds = time.perf_counter() - started
                 if graph_agent:
                     agent = CounterfactualGraphAgent(
@@ -206,95 +230,104 @@ def run_batch(args, backend_factory=None):
                 location = details["traceback"][-1]
                 print(f"[error] {error} at {location['file']}:{location['line']} "
                       f"in {location['function']} (see conversation log)", flush=True)
-                read_seconds = time.perf_counter() - started
+                if read_seconds is None:
+                    read_seconds = time.perf_counter() - started
             # Evaluation metadata is attached only after the agent returns.
             # A budget-exhausted run may still carry a salvaged last ordering.
             diagnosis = result.get("diagnosis") or {}
             completed = result.get("termination") == "completed"
-            layer_order = diagnosis.get("layer_order", []) if isinstance(diagnosis, dict) else []
-            fault_order = diagnosis.get("fault_order", []) if isinstance(diagnosis, dict) else []
             row = {"case": case.name, "load": case.load,
                    "sample_id": identity["sample_id"], "sample_path": identity["sample_path"],
                    "sample_path_absolute": identity["sample_path_absolute"], "sample_mapping": mapping_relative,
-                   "fault": case.label.get("fault_type", ""), "category": "+".join(gt_layers) or "unlabeled",
-                   "true_layers": gt_layers, "true_types": gt_types,
+                   "fault": case.label.get("fault_type", ""),
+                   "category": case.application if service_level else "+".join(gt_layers) or "unlabeled",
                    "status": "success" if completed else "failed", "error": error,
                    "termination": result.get("termination", "input_error"),
                    "backend": args.backend, "evidence_mode": args.evidence_mode, **variant,
-                   "mask_csv_gen_auth": args.mask_csv_gen_auth,
                    "topology_mode": case.topology_mode, "fault_mode": case.fault_mode,
                    "persistence": case.fault_mode,
-                   "candidate_layers": result.get("candidate_layers", []),
-                   "excluded_layers": result.get("excluded_layers", []),
-                   "unsupported_layers": result.get("unsupported_layers", []),
-                   "supported_layers": [k for k, v in result.get("layers", {}).items()
-                                        if v.get("support_state") == "present"],
-                   "vetoed_supported_layers": [k for k, v in result.get("layers", {}).items()
-                                               if v.get("state") == "excluded"
-                                               and v.get("support_state") == "present"],
-                   "parked_layers": result.get("parked_layers", []),
-                   "skipped_layers": result.get("skipped_layers", []),
-                   "rules_cached": sum(len(v.get("supported_rules", []))
-                                       for v in result.get("layers", {}).values()),
-                   "rules_pruned": sum(len(entry.get("closed_rules", []))
-                                       for entry in result.get("pruning_log", [])),
+                   "token_usage": result.get("token_usage") or {},
+                   "diagnostic_status": diagnosis.get("diagnostic_status"),
                    "rounds_to_stage2": (result.get("context") or {}).get("stage_two_round"),
                    "commit_every": args.commit_every,
                    "submit_checkpoints": (result.get("context") or {}).get("submit_checkpoints", 0),
                    "context_max_prompt_tokens": (result.get("context") or {}).get("max_prompt_tokens"),
-                   "token_usage": result.get("token_usage") or {},
                    "truncations": (result.get("context") or {}).get("truncations", 0),
-                   "layer_order": layer_order, "fault_order": fault_order,
-                   "layer_rank": best_rank(layer_order, gt_layers), "fault_rank": best_rank(fault_order, gt_types),
-                   "diagnostic_status": diagnosis.get("diagnostic_status"),
-                   "unexplained_reason": diagnosis.get("unexplained_reason") if isinstance(diagnosis, dict) else None,
-                   "salvaged": bool(diagnosis.get("salvaged")) if isinstance(diagnosis, dict) else False,
+                   "unexplained_reason": diagnosis.get("unexplained_reason"),
+                   "salvaged": bool(diagnosis.get("salvaged")),
                    "timing": {"read": read_seconds, **result.get("timing", {}), "total": time.perf_counter() - started},
                    "artifact": str(artifact.relative_to(out)),
                    "conversation_jsonl": str(conversation.jsonl_path.relative_to(out)),
                    "conversation_log": str(conversation.text_path.relative_to(out)),
                    "graph_events_log": (str(graph_events.path.relative_to(out))
                                         if graph_events.path.is_file() else None)}
+            if service_level:
+                order = diagnosis.get("service_order", [])
+                rank = order.index(gt) + 1 if gt in order else 0
+                row.update(namespace=case.namespace, application=case.application, true_services=[gt],
+                           service_order=order, service_rank=rank, gt=gt, rank=rank,
+                           candidate_services=result.get("candidate_layers", []),
+                           excluded_services=result.get("excluded_layers", []),
+                           top1=next(iter(order), None), root_cause=case.label.get("root_cause", ""))
+            else:
+                layer_order = diagnosis.get("layer_order", [])
+                fault_order = diagnosis.get("fault_order", [])
+                row.update({
+                    "true_layers": gt_layers, "true_types": gt_types,
+                    "candidate_layers": result.get("candidate_layers", []),
+                    "excluded_layers": result.get("excluded_layers", []),
+                    "unsupported_layers": result.get("unsupported_layers", []),
+                    "supported_layers": [k for k, v in result.get("layers", {}).items()
+                                        if v.get("support_state") == "present"],
+                    "vetoed_supported_layers": [k for k, v in result.get("layers", {}).items()
+                                               if v.get("state") == "excluded"
+                                               and v.get("support_state") == "present"],
+                    "parked_layers": result.get("parked_layers", []),
+                    "skipped_layers": result.get("skipped_layers", []),
+                    "rules_cached": sum(len(v.get("supported_rules", []))
+                                       for v in result.get("layers", {}).values()),
+                    "rules_pruned": sum(len(entry.get("closed_rules", []))
+                                       for entry in result.get("pruning_log", [])),
+                    "layer_order": layer_order, "fault_order": fault_order,
+                    "layer_rank": best_rank(layer_order, gt_layers), "fault_rank": best_rank(fault_order, gt_types),
+                })
             write_json(artifact, {**result, "sample_metadata": identity, "sample_mapping": mapping_relative, "evaluation": row})
             rows.append(row)
             save_results()
             tokens = (row.get("token_usage") or {}).get("total_tokens")
-            print(f"[eval] layer rank={row['layer_rank']} fault-type rank={row['fault_rank']} "
-                  f"retained={row['candidate_layers']} tokens={tokens} "
-                  f"termination={row['termination']}")
+            if service_level:
+                print(f"[eval] service rank={row['service_rank']} top1={row['top1']} "
+                      f"tokens={tokens} termination={row['termination']}")
+            else:
+                print(f"[eval] layer rank={row['layer_rank']} fault-type rank={row['fault_rank']} "
+                      f"retained={row['candidate_layers']} tokens={tokens} "
+                      f"termination={row['termination']}")
         categories = sorted({r["category"] for r in rows})
-        for dimension in ("layers", "types"):
+        for dimension in dimensions:
             summarize(tag + "_" + dimension, projection(rows, dimension), categories=categories)
-        print("\nTwo-dimensional metrics:")
-        print(json.dumps(evaluate(rows, False), ensure_ascii=False, indent=2))
-    for dimension in ("layers", "types"):
+        print("\nService-level metrics:" if service_level else "\nTwo-dimensional metrics:")
+        print(json.dumps(evaluate_rows(rows, False), ensure_ascii=False, indent=2))
+    for dimension in dimensions:
         write_sublogs(out_root, ts, tag + "_" + dimension, projection(rows, dimension), categories=categories)
-    write_json(Path(out_root) / f"metrics-{tag}_{ts}.json", evaluate(rows))
+    write_json(Path(out_root) / f"metrics-{tag}_{ts}.json", evaluate_rows(rows))
     return rows
 
 
-def parser():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dataset", choices=("MDOC", "MAR", "MARBLEBench"), default="MDOC")
-    ap.add_argument("--root", help="默认 benchmark/data/<dataset>/agent_faults/topology_runs")
-    ap.add_argument("--topology-modes", nargs="+", choices=TOPOLOGY_MODES, default=list(TOPOLOGY_MODES), help="第一层：协同模式")
-    ap.add_argument("--fault-modes", nargs="+", choices=FAULT_MODES, default=list(FAULT_MODES), help="第二层：故障模式")
+def parser(*, service_only=False):
+    ap = argparse.ArgumentParser(description="MicroCEARCL 云边微服务故障定位" if service_only else __doc__)
+    datasets = tuple(SERVICE_DATASETS) if service_only else ("MDOC", "MAR", "MARBLEBench", *SERVICE_DATASETS)
+    ap.add_argument("--dataset", choices=datasets, required=service_only, default=None if service_only else "MDOC")
+    ap.add_argument("--root", help="服务数据默认使用 benchmark/data/MicroCERCL/abnormal 下对应的应用目录"
+                    if service_only else "覆盖 benchmark/data 下所选数据集的默认目录")
     ap.add_argument("--limit", type=int,
                     help="在跳过已执行样本之后，本次最多执行的新样本数")
     ap.add_argument("--resume", action="store_true",
                     help="扫描当前 dataset 的历史 mapping.json，跳过已有终态结果的 sample")
     ap.add_argument("--resume-from", nargs="+",
-                    help="原地更新第一个指定批次的样本、日志和完整汇总；额外来源用于跳过已执行样本；"
-                         "--root/topology/fault 可不同")
+                    help="原地更新第一个指定批次的样本、日志和完整汇总；额外来源用于跳过已执行样本")
     ap.add_argument("--resume-retry-failed", action="store_true",
                     help="resume 时只跳过成功样本，重跑失败/预算耗尽样本")
-    ap.add_argument("--baseline", help="可选，同条件正常 sample，用于请求处理延迟对照")
-    ap.add_argument('--topology-file', help='可选，节点到区域/CIDR 的观测元数据 JSON；不写入提示词')
-    ap.add_argument('--skip-unhit-samples', action=argparse.BooleanOptionalAction, default=True,
-                    help='默认跳过注入命中为 0 或缺少命中计数的 sample；单独记录且不计入准确率')
     ap.add_argument("--backend", choices=("llm", "replay"), default="llm")
-    ap.add_argument("--agent", choices=("react", "graph"), default="react",
-                    help="react=ReAct 基线（默认）；graph=证据图引导的主循环")
     ap.add_argument("--replay", help="离线回放 JSON；仅验证管线，不报告为真实 LLM 结果")
     ap.add_argument("--model")
     ap.add_argument("--base-url")
@@ -302,6 +335,20 @@ def parser():
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--max-rounds", type=int, default=32)
     ap.add_argument("--max-tool-calls", type=int, default=100)
+    ap.add_argument("--tag")
+    topology_choices = SERVICE_TOPOLOGY_MODES if service_only else (*TOPOLOGY_MODES, *SERVICE_TOPOLOGY_MODES)
+    ap.add_argument("--topology-modes", nargs="+", choices=topology_choices,
+                    default=None if service_only else list(TOPOLOGY_MODES),
+                    help="协同模式或服务故障所在的云边位置")
+    ap.add_argument("--fault-modes", nargs="+", choices=(*FAULT_MODES, "unrecorded"),
+                    default=None if service_only else list(FAULT_MODES),
+                    help="故障持续模式；传统样本未记录时使用 unrecorded")
+    ap.add_argument("--baseline", help="可选，同条件正常 sample，用于请求处理延迟对照")
+    ap.add_argument('--topology-file', help='MDOC/MAR 可选的节点区域/CIDR 元数据 JSON；服务级拓扑由 trace 提供')
+    ap.add_argument('--skip-unhit-samples', action=argparse.BooleanOptionalAction, default=True,
+                    help='MDOC/MAR 默认跳过注入命中为 0 或缺少命中计数的 sample；单独记录且不计入准确率')
+    ap.add_argument("--agent", choices=("react", "graph"), default="react",
+                    help="react=ReAct 基线（默认）；graph=证据图引导的主循环")
     ap.add_argument("--commit-every", type=int, default=5,
                     help="连续 N 轮无 Stage-1 提交时强制一次 submit 检查点；0 关闭周期检查点")
     ap.add_argument("--evidence-mode", choices=("runtime",), default="runtime")
@@ -324,21 +371,18 @@ def parser():
                     help="graph agent 保存跨轮假设，并按含命题的子图重叠率引导取证")
     ap.add_argument("--context-budget", type=int, default=24000,
                     help="transcript 投影后的字符预算")
-    ap.add_argument("--mask-csv-gen-auth", action=argparse.BooleanOptionalAction, default=True,
-                    help="保留已知 csv-gen 数据污染屏蔽；不作为通用诊断分类规则")
-    ap.add_argument("--tag")
     return ap
 
 
-def main():
-    ap = parser()
-    args = ap.parse_args()
-    if args.m3 and args.agent != "graph":
-        ap.error("--m3 需要 --agent graph")
+def main(argv=None, *, service_only=False):
+    ap = parser(service_only=service_only)
+    args = ap.parse_args(argv)
     if args.backend == "replay" and not args.replay:
         ap.error("--backend replay 需要 --replay")
     if any(v <= 0 for v in (args.max_rounds, args.max_tool_calls, args.timeout, args.max_tokens)):
         ap.error("预算和 timeout 必须大于零")
+    if args.m3 and args.agent != "graph":
+        ap.error("--m3 需要 --agent graph")
     if args.commit_every < 0:
         ap.error("--commit-every 不能为负数（0 表示关闭周期检查点）")
     if args.m2_combination_size < 1 or args.m2_max_combinations < 1:
@@ -347,7 +391,7 @@ def main():
         ap.error("--limit 必须大于零")
     if args.tag and (Path(args.tag).name != args.tag or args.tag in (".", "..")):
         ap.error("--tag 必须为单个文件名")
-    run_batch(args)
+    return run_batch(args)
 
 
 if __name__ == "__main__":

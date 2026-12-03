@@ -30,7 +30,7 @@ class Policy:
     structural comparisons use ordinal levels, and independence is defined as
     *below* the linking floor rather than with its own constant.
     """
-    link_semantic: float = 0.62
+    link_semantic: float = 0.60
 
 
 @dataclass

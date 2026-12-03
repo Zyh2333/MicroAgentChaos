@@ -10,8 +10,6 @@ services=(
     agent-network-marble-database
     agent-network-marble-world
     agent-network-marble-werewolf
-    agent-network-marble-minecraft
-    agent-network-planner
 )
 export TOPOLOGY_MODE="${TOPOLOGY_MODE:-dynamic}"
 case "$TOPOLOGY_MODE" in
@@ -31,6 +29,10 @@ case "$TOPOLOGY_MODE" in
     ;;
   *) echo "TOPOLOGY_MODE must be edge-preference, cloud-preference, or dynamic" >&2; exit 2 ;;
 esac
+if [[ "$FAULT_ZONE" == cloud ]]; then
+  services+=(agent-network-marble-minecraft)
+fi
+services+=(agent-network-planner)
 case "$FAULT_ZONE" in
   edge)
     for i in "${!services[@]}"; do

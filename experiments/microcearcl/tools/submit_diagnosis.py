@@ -36,7 +36,8 @@ def run(agent, arguments, stage):
                 'errors': [{'code': 'stage', 'message': 'submit_diagnosis 只在 Stage 2 可用'}]}
     # Keep the last Stage-2 payload even if validation fails, so budget
     # exhaustion can salvage the ordering and any valid diagnoses.
-    if isinstance(arguments.get('layer_order'), list):
+    order_field = agent.registry.order_field
+    if isinstance(arguments.get(order_field), list):
         agent.last_stage_two = deepcopy(arguments)
     agent.context_stats['diagnosis_submissions'] += 1
     try:
@@ -50,6 +51,6 @@ def run(agent, arguments, stage):
                 'rounds_remaining': agent.max_rounds - len(agent.history)}
     return {'committed': True, 'diagnosis': result,
             'diagnostic_status': result.get('diagnostic_status'),
-            'layer_order': result.get('layer_order'),
+            order_field: result.get(order_field),
             'fault_order': result.get('fault_order'),
             'rounds_remaining': agent.max_rounds - len(agent.history)}

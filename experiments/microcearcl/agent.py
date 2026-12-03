@@ -4,15 +4,13 @@ import hashlib
 import time
 from copy import deepcopy
 from .registry import Registry, CHECKS, DIAGNOSES, SUBMITS
-from .prompts import SYSTEM, SYSTEM_WITH_EVIDENCE_GRAPH
-from .rules import LAYERS, controls, counterfactuals, predictions
+from .prompts import SYSTEM, SYSTEM_WITH_EVIDENCE_GRAPH, service_system
+from .rules import controls, counterfactuals, predictions
 from .utils import worklist
 from .utils.evidence_graph import EvidenceGraphBridge
-from .utils.observation_summary import READERS
 from .utils.process_response import run as process_response
 from .utils.finish_diagnosis import ValidationErrors, salvage
 from .utils.conversation_log import error_info, timestamp
-from .utils.background_noise import policy as background_policy, POLICY
 from .utils.transcript_budget import bounded, size as json_size
 
 
@@ -92,17 +90,13 @@ class CounterfactualAgent:
                           else {"backend": self.backend.name, "model": self.backend.model})
         allowed = ("backend", "model", "base_url", "timeout_seconds", "max_retries", "request_parameters", "replay_file")
         self.configuration = {**{k: backend_config[k] for k in allowed if k in backend_config},
-                              "input_filters": {"mask_csv_gen_auth": sample.mask_csv_gen_auth, "policy": POLICY},
                               "max_rounds": self.max_rounds, "max_tool_calls": self.max_tool_calls,
                               "commit_every": self.commit_every,
                               "evidence_graph": self.evidence_graph_enabled,
-                              "evidence_degree_budget": self.evidence_degree_budget,
-                              "prompt_sha256": hashlib.sha256(self.prompt.encode()).hexdigest()}
-        self.messages = [{"role": "system", "content": self.prompt}, {"role": "user", "content": json.dumps({
-            "request": "检测异常，进行反事实验证与两阶段诊断。", "services": sample.cache.get("services", []),
-            "modalities": {"metrics": sample.ns("metrics").is_dir(), "logs": sample.ns("log").is_dir(),
-                           "execution_graph": sample.ns("graph").is_dir()},
-            "evidence_mode": sample.mode, "input_filter": background_policy(sample).report()}, ensure_ascii=False)}]
+                              "evidence_degree_budget": self.evidence_degree_budget}
+        prompt = service_system(evidence_graph=self.evidence_graph_enabled) if self.registry.service_level else self.prompt
+        self._initialize_messages(sample, prompt, "检测异常，进行反事实验证与两阶段诊断。",
+                                  evidence_mode=sample.mode)
         # Streaming digest: O(new messages) per round instead of re-encoding the
         # whole growing history, which churned hundreds of MB per long run.
         self._message_hasher = hashlib.sha256()
@@ -133,8 +127,7 @@ class CounterfactualAgent:
                     "round": round_no,
                     "rounds_remaining": self.max_rounds - round_no,
                     "state": self._stage_state(),
-                    "next": "本轮只提供 submit_layer：至少提交一个层（support_state=unknown 也可）。"
-                            "Stage 1 关闭后，Stage 2 还需要读取新证据和最终提交的轮次。"},
+                    "next": self._checkpoint_instruction()},
                     ensure_ascii=False)}
                 self._append_message(notice)
                 self.context_stats["submit_checkpoints"] += 1
@@ -217,7 +210,8 @@ class CounterfactualAgent:
                     parsed = json.loads(content)
                     # Remember the last ordering a Stage-2 submission actually contained,
                     # even if the submission is rejected, so budget exhaustion can keep it.
-                    if self.stage == 2 and isinstance(parsed, dict) and isinstance(parsed.get('layer_order'), list):
+                    if self.stage == 2 and isinstance(parsed, dict) and isinstance(
+                            parsed.get(self.registry.order_field), list):
                         self.last_stage_two = deepcopy(parsed)
                     submitted_stage = self.stage
                     update = process_response(self, parsed)
@@ -312,6 +306,26 @@ class CounterfactualAgent:
         self.messages.append(message)
         self._message_hasher.update(_frame(message))
 
+    def _initialize_messages(self, sample, prompt, request, **context):
+        fields = {"request": request, "services": sample.cache.get("services", [])}
+        if self.registry.service_level:
+            fields["namespace"] = sample.namespace
+            fields["modalities"] = {"metrics": sample.ns("metrics").is_dir(), "trace": sample.ns("trace").is_dir()}
+        else:
+            fields["modalities"] = {"metrics": sample.ns("metrics").is_dir(), "logs": sample.ns("log").is_dir(),
+                                    "execution_graph": sample.ns("graph").is_dir()}
+        fields.update(context)
+        self.configuration["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+        self.messages = [{"role": "system", "content": prompt},
+                         {"role": "user", "content": json.dumps(fields, ensure_ascii=False)}]
+
+    def _checkpoint_instruction(self):
+        if self.registry.service_level:
+            return ("本轮只提供 submit_layer：至少提交一个服务（support_state=unknown 也可）。"
+                    "Stage 1 关闭后进入 Stage 2 服务排序。")
+        return ("本轮只提供 submit_layer：至少提交一个层（support_state=unknown 也可）。"
+                "Stage 1 关闭后，Stage 2 还需要读取新证据和最终提交的轮次。")
+
     def _emit(self, event, payload):
         if self._event_sink:
             self._event_sink(event, deepcopy(payload))
@@ -390,7 +404,7 @@ class CounterfactualAgent:
         work, so a finished Stage 1 is not blocked.  This is the single
         definition shared by the ReAct and graph agents.
         """
-        if self.stage != 1 or not worklist.required(self.assessments):
+        if self.stage != 1 or not worklist.required(self.assessments, layers=worklist.layers_for(self)):
             return None
         if (self.max_rounds >= 8 and round_no >= self.max_rounds - 4
                 and self.last_commit_round < round_no - 1):
@@ -436,17 +450,17 @@ class CounterfactualAgent:
         try:
             result = self.registry.invoke(name, args, self.stage)
         except Exception as exc:
-            if name in READERS and name in self.registry.calls:
+            if name in self.registry.readers and name in self.registry.calls:
                 self.observations[name] = {"status": "error", "error": type(exc).__name__}
             raise
         else:
-            if (name in READERS and isinstance(result, dict)
+            if (name in self.registry.readers and isinstance(result, dict)
                     and not result.get("duplicate_of")):
                 self.observations[name] = {"status": "loaded", **result}
             self._sync_evidence_graph(name)
             return result
         finally:
-            if name in READERS:
+            if name in self.registry.readers:
                 self.read_seconds += time.perf_counter() - started
 
     def _sync_evidence_graph(self, name):
@@ -465,12 +479,13 @@ class CounterfactualAgent:
     def _candidates(self):
         # Gate 1: support is required. Unassessed layers stay visible so backend
         # failures do not silently drop the whole search space.
-        return worklist.visible_candidates(self.assessments)
+        return worklist.visible_candidates(self.assessments, self.registry.layers)
 
     def _stage_state(self):
         """Compact checkpoint state: required work, cached/pruned rules, revisits."""
         ledger, pruned = {}, []
-        for layer in LAYERS:
+        layers = self.registry.layers
+        for layer in layers:
             record = self.assessments.get(layer) or {}
             state = record.get('state', 'unsubmitted')
             ledger[layer] = {'state': state,
@@ -485,16 +500,16 @@ class CounterfactualAgent:
                                'closed_rules': list(predictions(layer))
                                                + list(counterfactuals(layer))
                                                + list(controls(layer))})
-        return {'required': worklist.required(self.assessments),
-                'optional': worklist.optional(self.assessments),
-                'candidates': worklist.candidates(self.assessments),
+        return {'required': worklist.required(self.assessments, layers=layers),
+                'optional': worklist.optional(self.assessments, layers),
+                'candidates': worklist.candidates(self.assessments, layers),
                 'visible': self._candidates(),
-                'parked': worklist.parked(self.assessments),
+                'parked': worklist.parked(self.assessments, layers),
                 'ledger': ledger, 'pruned': pruned,
                 'last_commit_round': self.last_commit_round}
 
     def _strict_candidates(self):
-        return worklist.candidates(self.assessments)
+        return worklist.candidates(self.assessments, self.registry.layers)
 
     def _result(self, termination, started):
         # Checkpoints are serialized synchronously by the caller; copying the whole
@@ -531,6 +546,5 @@ class CounterfactualAgent:
                 "evidence_graph": (self.evidence_graph.graph_summary()
                                    if self.evidence_graph is not None else None),
                 "warnings": self.registry.sample.warnings,
-                "input_filter": deepcopy(background_policy(self.registry.sample).report()),
                 "timing": {"read_observations": self.read_seconds, "localize": time.perf_counter() - started,
                            "rss_mb": rss_mb, "peak_rss_mb": round(self.peak_rss_mb, 1)}}

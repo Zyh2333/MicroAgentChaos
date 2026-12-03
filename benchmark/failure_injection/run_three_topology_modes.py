@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime
 import hashlib
 import json
@@ -22,9 +23,10 @@ import yaml
 from agent_fault_task_catalog import (
     dataset_definitions as load_dataset_definitions,
     definitions_for_service as filter_definitions_for_service,
+    disabled_task_indices,
     parse_task_indices,
 )
-from select_edge_deployments import PLANNER, choose_services, edge_services_from_documents
+from select_edge_deployments import MAR_MINECRAFT, PLANNER, choose_services, edge_services_from_documents
 
 
 HERE = Path(__file__).resolve().parent
@@ -117,11 +119,17 @@ def log(run_dir: Path, message: str) -> None:
 
 
 def services_for_run(folder: str, requested: str, inject_fault: bool,
-                     edge_count: int) -> list[str]:
+                     edge_count: int, modes: list[str], dynamic_zone: str) -> list[str]:
     directory = HERE / folder
     available = {path.name.removeprefix("sum_chaos_cloud_").removesuffix(".sh")
                  for path in directory.glob("sum_chaos_cloud_*.sh")}
     available.discard("common")
+    if folder == "agent_faults_MAR" and (
+        "edge-preference" in modes or ("dynamic" in modes and dynamic_zone == "edge")
+    ):
+        if requested.removesuffix("-edge") == MAR_MINECRAFT:
+            raise ValueError(f"{MAR_MINECRAFT} is a cloud-only singleton in MAR")
+        available.discard(MAR_MINECRAFT)
     if requested != "all":
         service = requested.removesuffix("-edge")
         if service not in available and not (service == "common" and inject_fault):
@@ -168,20 +176,73 @@ def load_workload(dataset: str, marble_seed: str, runtime_env: dict | None = Non
     return lambda service: (filter_definitions_for_service(definitions, service), resources)
 
 
+def limited_minecraft_indices(folder: str, service: str, definitions: list[dict]) -> set[int]:
+    if folder != "agent_faults_MAR" or service != "common":
+        return set()
+    return {index for index, item in enumerate(definitions)
+            if MAR_MINECRAFT in item.get("services", [item["name"]])}
+
+
+def sample_mar_common_tasks(definitions: list[dict], candidates: list[int], minecraft: set[int],
+                            task_count: int, rng: random.Random) -> list[int]:
+    minecraft = minecraft.intersection(candidates)
+    eligible_count = len(candidates) - max(0, len(minecraft) - 1)
+    if task_count > eligible_count:
+        raise ValueError(f"MAR common: requested {task_count} tasks with at most one Minecraft task; "
+                         f"only {eligible_count} are eligible")
+
+    groups: dict[str, list[int]] = {}
+    for index in candidates:
+        item = definitions[index]
+        services = item.get("services", [item["name"]])
+        if index in minecraft:
+            group = MAR_MINECRAFT
+        else:
+            group = services[0] if len(services) == 1 else "multi-service"
+        groups.setdefault(group, []).append(index)
+
+    # Each round takes one task per available group before any group gets another.
+    active_groups = list(groups.values())
+    for candidates in active_groups:
+        rng.shuffle(candidates)
+    if minecraft:
+        del groups[MAR_MINECRAFT][1:]
+
+    indices = []
+    while len(indices) < task_count:
+        rng.shuffle(active_groups)
+        for candidates in active_groups[:task_count - len(indices)]:
+            indices.append(candidates.pop())
+        active_groups = [candidates for candidates in active_groups if candidates]
+    return sorted(indices)
+
+
 def select_service(folder: str, service: str, task_count: int, edge_count: int,
                    seed: int, definitions_for_service, explicit: str = "") -> dict:
     available = edge_deployments(folder) - {PLANNER}
     definitions, resources = definitions_for_service(service)
+    minecraft = limited_minecraft_indices(folder, service, definitions)
+    disabled = disabled_task_indices(FOLDERS[folder], definitions)
     if explicit:
         indices = parse_task_indices(explicit, len(definitions))
         if len(indices) != task_count:
             raise ValueError(f"{service}: TASK_SAMPLE_COUNT disagrees with AGENT_FAULT_TASK_INDEX")
+        if blocked := disabled.intersection(indices):
+            raise ValueError(f"{service}: AGENT_FAULT_TASK_INDEX includes disabled pure coding COMPLEX "
+                             f"tasks at indices {sorted(blocked)}")
+        if len(minecraft.intersection(indices)) > 1:
+            raise ValueError("MAR common: AGENT_FAULT_TASK_INDEX can include at most one Minecraft task")
     else:
-        if task_count > len(definitions):
-            raise ValueError(f"{service} has {len(definitions)} tasks; requested {task_count}")
+        candidates = [index for index in range(len(definitions)) if index not in disabled]
+        if task_count > len(candidates):
+            raise ValueError(f"{service} has {len(candidates)} eligible tasks; requested {task_count}")
         service_seed = int.from_bytes(
             hashlib.sha256(f"{seed}:{service}".encode()).digest()[:8], "big")
-        indices = sorted(random.Random(service_seed).sample(range(len(definitions)), task_count))
+        rng = random.Random(service_seed)
+        if folder == "agent_faults_MAR" and service == "common":
+            indices = sample_mar_common_tasks(definitions, candidates, minecraft, task_count, rng)
+        else:
+            indices = sorted(rng.sample(candidates, task_count))
     edge_seed = int.from_bytes(
         hashlib.sha256(f"{seed}:edge-services:{service}".encode()).digest()[:8], "big")
     edge_services = choose_services(folder, available, service, edge_count,
@@ -207,7 +268,6 @@ def create_selection(folder: str, requested: str, task_count: int,
     if edge_count < 1:
         raise ValueError("EDGE_SERVICE_SAMPLE_COUNT must be a positive integer")
     inject_fault = os.environ.get("INJECT_FAULT", "true").lower() not in {"false", "0", "no", "off"}
-    services = services_for_run(folder, requested, inject_fault, edge_count)
     seed_text = os.environ.get("TASK_SELECTION_SEED", "").strip()
     seed = int(seed_text) if seed_text else secrets.randbits(63)
     marble_seed = os.environ.get("MARBLE_SAMPLE_SEED", "").strip() or str(seed % (2 ** 32))
@@ -216,6 +276,8 @@ def create_selection(folder: str, requested: str, task_count: int,
         dynamic_zone = random.Random(seed).choice(("cloud", "edge"))
     if dynamic_zone not in {"cloud", "edge"}:
         raise ValueError("DYNAMIC_FAULT_ZONE must be cloud or edge")
+    modes = topology_modes(os.environ.get("TOPOLOGY_MODES"))
+    services = services_for_run(folder, requested, inject_fault, edge_count, modes, dynamic_zone)
     validate_planner_hosts(os.environ.get("AGENT_FAULT_PLANNER_HOSTS", ""))
     definitions_for_service = load_workload(dataset, marble_seed)
     explicit = os.environ.get("AGENT_FAULT_TASK_INDEX", "").strip()
@@ -234,7 +296,7 @@ def create_selection(folder: str, requested: str, task_count: int,
         "dataset": dataset,
         "requested_service": requested,
         "services": services,
-        "modes": topology_modes(os.environ.get("TOPOLOGY_MODES")),
+        "modes": modes,
         "task_sample_count": len(next(iter(selected.values()))["indices"]),
         "edge_service_sample_count": edge_count,
         "selection_seed": seed,
@@ -255,6 +317,12 @@ def verify_selection(plan: dict) -> None:
         definitions, resources = definitions_for_service(service)
         if len(definitions) != saved["pool_size"]:
             raise ValueError(f"{service}: task pool size changed since selection")
+        if blocked := disabled_task_indices(plan["dataset"], definitions).intersection(saved["indices"]):
+            raise ValueError(f"{service}: saved selection includes disabled pure coding COMPLEX tasks "
+                             f"at indices {sorted(blocked)}; start a new run")
+        minecraft = limited_minecraft_indices(plan["folder"], service, definitions)
+        if len(minecraft.intersection(saved["indices"])) > 1:
+            raise ValueError("MAR common: saved selection includes more than one Minecraft task; start a new run")
         for task in saved["tasks"]:
             index = task["index"]
             if task_fingerprint(definitions[index], resources) != task["sha256"]:
@@ -407,7 +475,8 @@ def main() -> int:
         runtime = runtime_for_resume(plan)
         inject_fault = runtime.get("INJECT_FAULT", "true").lower() not in {"false", "0", "no", "off"}
         selected_services = services_for_run(args.folder, args.service, inject_fault,
-                                             plan["edge_service_sample_count"])
+                                             plan["edge_service_sample_count"], selected_modes,
+                                             plan["dynamic_fault_zone"])
         if not args.plan_only and any(mode != "dynamic" for mode in selected_modes) and not any(
             runtime.get(name)
             for name in ("HOST_IP", "LOCUST_HOST")
@@ -458,7 +527,9 @@ def main() -> int:
             log(run_dir, f"DYNAMIC fault target zone: {plan['dynamic_fault_zone']} (planner requests use both zones)")
         for service in plan["services"]:
             entry = plan["selection"][service]
-            log(run_dir, f"SELECTED {service} indices={entry['indices']} edge_services={entry['edge_services']}")
+            task_counts = dict(sorted(Counter(task["name"] for task in entry["tasks"]).items()))
+            log(run_dir, f"SELECTED {service} indices={entry['indices']} tasks={task_counts} "
+                f"edge_services={entry['edge_services']}")
     if args.plan_only:
         log(run_dir, "PLAN ONLY; no workloads started")
         return 0

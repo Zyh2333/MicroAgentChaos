@@ -6,7 +6,6 @@ merges the delta through ``process_response``.  A tool-call round can therefore
 advance the ledger directly, without spending a separate tool-free turn on a
 JSON submission.
 """
-from ..rules import LAYERS
 from ..utils import worklist
 from ..utils.check_observations import check
 from ..utils.finish_diagnosis import ValidationErrors
@@ -117,7 +116,7 @@ def run(agent, arguments, stage):
     if stage != 1:
         return _failure(agent, layer,
                         'submit_layer 只在 Stage 1 可用；Stage 2 请使用 submit_diagnosis')
-    if layer not in LAYERS:
+    if layer not in worklist.layers_for(agent):
         return _failure(agent, layer, 'layer 必须来自规则注册表')
     if not any(key in arguments for key in
                ('support', 'support_state', 'contradictions', 'controls', 'cf',

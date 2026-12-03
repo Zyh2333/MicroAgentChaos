@@ -375,9 +375,11 @@ def collect_node_metric(config: Config, _dir: str, is_header: bool):
     prom_util = PrometheusClient(config)
     nodes = KubernetesClient(config).get_nodes()
     for node in nodes:
+        col_name = '(node)' + node.name + '_network'
+        if col_name in df.columns:
+            continue
         prom_sql = 'rate(node_network_transmit_packets_total{device="cni0", instance="%s"}[1m]) / 1000' % node.node_name
         response = prom_util.execute_prom(config.prom_range_url_node, prom_sql)
-        # change
         if response == []:
             continue
         values = response[0]['values']
@@ -387,28 +389,9 @@ def collect_node_metric(config: Config, _dir: str, is_header: bool):
         node_df['timestamp'] = timestamp
         node_df['timestamp'] = node_df['timestamp'].astype('datetime64[s]')
         metric = pd.Series(values[1])
-        col_name = '(node)' + node.name + '_network'
         node_df[col_name] = metric
         node_df[col_name] = node_df[col_name].astype('float64')
         node_df = node_df.fillna(-1)
-        if df.empty:
-            df = node_df
-        else:
-            df = pd.merge(df, node_df, on='timestamp', how='outer')
-        df = df.fillna(-1)
-
-        # prom_sql = 'rate(node_network_transmit_packets_total{device="raven0", instance="%s"}[3m]) / 1000' % node.node_name
-        # response = prom_util.execute_prom(config.prom_range_url_node, prom_sql)
-        # values = response[0]['values']
-        # values = list(zip(*values))
-        # node_df = pd.DataFrame()
-        # node_df['timestamp'] = timestamp
-        # node_df['timestamp'] = node_df['timestamp'].astype('datetime64[s]')
-        # metric = pd.Series(values[1])
-        # col_name = '(node)' + node.name + '_edge_network'
-        # node_df[col_name] = metric
-        # node_df[col_name] = node_df[col_name].astype('float64')
-        # node_df = node_df.fillna(0)
         if df.empty:
             df = node_df
         else:

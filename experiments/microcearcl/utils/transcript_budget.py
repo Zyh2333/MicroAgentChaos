@@ -38,8 +38,7 @@ def _stub(output, original):
     keys = sorted(data) if isinstance(data, dict) else []
     return {'evidence_id': output.get('evidence_id') if isinstance(output, dict) else None,
             'data': {'omitted': True, 'original_chars': original, 'top_level_keys': keys,
-                     'note': '结果超出转录预算；用 read_evidence(<evidence_id>) 按记录回读'},
-            'input_filter': output.get('input_filter') if isinstance(output, dict) else None}
+                     'note': '结果超出转录预算；用 read_evidence(<evidence_id>) 按记录回读'}}
 
 
 def bounded(output, budget=DEFAULT_BUDGET, records=DEFAULT_RECORDS, text=DEFAULT_TEXT):
