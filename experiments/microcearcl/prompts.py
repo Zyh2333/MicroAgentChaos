@@ -131,8 +131,9 @@ graph.hypotheses.pairs 按重叠率从高到低排列。
 - intersection 是两个假设子图共有的节点数与共有的边数之和。
 - union 是两个子图合并去重后的节点数与边数之和。
 - overlap 等于 intersection / union，衡量两个子图的结构重叠程度，仅用于引导取证。
-- shared_evidence 列出双方共有的证据 ID，含经所支持命题引用的证据，等价观测合并后最多列 4 个。
-- unique_evidence 按假设 ID 列出各自子图独有的证据 ID，每侧最多 4 个。
+- shared_evidence 列出双方共有的记录 ID，unique_evidence 按假设 ID 列出各自独有的记录 ID，每列表最多 4 个。
+- 假设的证据列表可含尚待核实的独立记录。优先展示影响判定的新增记录，其余按最近获取时间展示。
+- 这些记录的摘要随图状态发送，直接查看 graph.evidence[id].summary。
 对照共有与独有证据，选择能区分两种解释的查询。"""
 
 

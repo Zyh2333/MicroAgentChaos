@@ -630,13 +630,13 @@ spec:
           readinessProbe:
             httpGet:
               path: /health
-              port: http
+              port: 10216
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
-              port: http
+              port: 10216
             initialDelaySeconds: 15
             periodSeconds: 20
           resources:

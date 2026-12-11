@@ -8,7 +8,7 @@ from .utils.conversation_log import safe_endpoint
 class ChatBackend:
     name = "llm"
 
-    def __init__(self, model=None, base_url=None, timeout=90, max_tokens=8192):
+    def __init__(self, model=None, base_url=None, timeout=300, max_tokens=8192):
         from openai import OpenAI
         api_key = os.environ.get("MICROCEARCL_API_KEY") or os.environ.get("OPENAI_API_KEY")
         self.model = model or os.environ.get("MICROCEARCL_MODEL")
@@ -34,8 +34,10 @@ class ChatBackend:
         """Release the HTTP connection pool when a batch ends."""
         self.client.close()
 
-    def complete(self, messages, tools):
+    def complete(self, messages, tools, *, thinking_budget=None):
         parameters = self.request_parameters()
+        if thinking_budget is not None:
+            parameters["extra_body"] = {"thinking_budget": thinking_budget}
         if tools is not None:
             parameters["tools"] = tools
         else:

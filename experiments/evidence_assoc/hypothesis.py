@@ -4,8 +4,10 @@ from copy import deepcopy
 from itertools import combinations
 import json
 
+from .evolution import _decision_test
+from .propositions import Claim, CONTRADICTION, DIAGNOSIS, SUPPORT, assess
 from .schema import Relation
-from .propositions import Claim, CONTRADICTION, SUPPORT
+from .view import independent_adjacency, independent_candidates
 
 
 def proposition_claims(proposition_evidence):
@@ -31,12 +33,21 @@ class HypothesisMemory:
         self.nodes = {}
         self.proposition_evidence = {}
         self.last_id = 0
+        self._initial_evidence = {}
+        self._acquired = {}
+        self._acquisition_order = 0
         if nodes:
             self.commit(deepcopy(nodes))
 
     def snapshot(self):
         return {"hypotheses": deepcopy(self.nodes),
                 "proposition_evidence": deepcopy(self.proposition_evidence)}
+
+    def record_acquisition(self, evidence_ids):
+        if evidence_ids:
+            self._acquisition_order += 1
+            for eid in evidence_ids:
+                self._acquired[eid] = self._acquisition_order
 
     def commit(self, nodes):
         """Contract confirmed nodes after the enclosing action succeeds."""
@@ -52,6 +63,10 @@ class HypothesisMemory:
                     if edge["id"] not in ids:
                         ids.append(edge["id"])
         self.nodes = {key: node for key, node in nodes.items() if node["status"] != "confirmed"}
+        self._initial_evidence = {
+            key: self._initial_evidence.get(key, {edge["id"] for edge in node["evidence"]})
+            for key, node in self.nodes.items()
+        }
         return changed
 
     def revised(self, updates, graph, allowed_rules, round_no):
@@ -146,13 +161,43 @@ class HypothesisMemory:
                     elements.add((source, "DEPENDENT", target))
         return elements, records
 
+    def _display_evidence(self, key, graph, by_rule, established, classes, adjacency):
+        node = self.nodes[key]
+        direct = {graph.class_of(edge["id"]) for edge in node["evidence"]}
+        if node["status"] != "pending":
+            return direct, set(), set()
+        fixed = {graph.class_of(eid) for eid in self._initial_evidence[key]}
+        fixed.update(graph.class_of(eid) for rule in node["supports"] for _, eid in by_rule[rule])
+        anchors = Claim(key, evidence_ids=[eid for root in sorted(fixed) for eid in classes.get(root, ())])
+        fixed_bundles = {graph.bundle_of(eid) for eid in anchors.evidence_ids}
+        candidates = {graph.class_of(observation.id)
+                      for _, observation in independent_candidates(anchors, graph, adjacency)
+                      if graph.bundle_of(observation.id) not in fixed_bundles}
+        candidates -= fixed | established
+        reviewed = candidates & {graph.class_of(edge["id"]) for edge in node["evidence"]
+                                 if edge["role"] == "basis"}
+        if not reviewed:
+            return direct, candidates, set()
+        # Test the extra independent support separately. The original support
+        # stays fixed, and already cited records cannot satisfy this extra claim.
+        supplemental = Claim(f"{key}:independent", evidence_ids=sorted(reviewed))
+        changed = _decision_test(assess(graph, [anchors, supplemental]), graph)
+        removed = frozenset(reviewed)
+        decisive = set()
+        if changed(removed):
+            decisive = {eid for eid in removed if not changed(removed - {eid})}
+        return direct, candidates, decisive
+
     def view(self, graph, claims, budget):
         """Present pairs in exact Jaccard order, including their inherited evidence."""
         by_rule = defaultdict(set)
+        established_rules = set(self.proposition_evidence)
         for rule, roles in self.proposition_evidence.items():
             for role, ids in roles.items():
                 by_rule[rule].update((role, eid) for eid in ids)
         for claim in claims:
+            if claim.kind in (SUPPORT, DIAGNOSIS) and claim.evidence_ids:
+                established_rules.add(claim.rule_id)
             for eid in claim.evidence_ids:
                 by_rule[claim.rule_id].add((claim.kind, eid))
             for eid in claim.control_ids:
@@ -177,11 +222,23 @@ class HypothesisMemory:
         view = {"nodes": visible, "pairs": rows, "total_nodes": len(self.nodes),
                 "positive_pairs": len(pairs)}
 
+        established = {graph.class_of(eid) for rule in established_rules for _, eid in by_rule[rule]}
+        classes = graph.classes()
+        adjacency = independent_adjacency(graph)
+        display = {key: self._display_evidence(key, graph, by_rule, established, classes, adjacency)
+                   for key in self.nodes}
+        acquired = {root: max(self._acquired.get(eid, 0) for eid in members)
+                    for root, members in classes.items()}
+
+        def evidence_order(ids, decisive, limit):
+            return sorted(ids, key=lambda eid: (eid not in decisive, -acquired.get(eid, 0), eid))[:limit]
+
         def compact(key):
             n = self.nodes[key]
+            direct, candidates, decisive = display[key]
             return {"statement": n["statement"][:240], "status": n["status"],
-                    "propositions": list(n["supports"]), "evidence_ids": [
-                        e["id"] for e in n["evidence"][-3:]]}
+                    "propositions": list(n["supports"]),
+                    "evidence_ids": evidence_order(direct | candidates, decisive, 3)}
 
         def fits():
             return len(json.dumps(view, ensure_ascii=False)) <= budget
@@ -189,10 +246,13 @@ class HypothesisMemory:
         for score, a, b, shared, union in pairs:
             added = [k for k in (a, b) if k not in visible]
             visible.update((k, compact(k)) for k in added)
-            left, right = pending[a][1], pending[b][1]
+            left = pending[a][1] | display[a][1]
+            right = pending[b][1] | display[b][1]
+            left_decisive, right_decisive = display[a][2], display[b][2]
             rows.append({"ids": [a, b], "overlap": score, "intersection": shared, "union": union,
-                         "shared_evidence": sorted(left & right)[:4],
-                         "unique_evidence": {a: sorted(left - right)[:4], b: sorted(right - left)[:4]}})
+                         "shared_evidence": evidence_order(left & right, left_decisive | right_decisive, 4),
+                         "unique_evidence": {a: evidence_order(left - right, left_decisive, 4),
+                                             b: evidence_order(right - left, right_decisive, 4)}})
             if not fits():
                 rows.pop()
                 for k in added:

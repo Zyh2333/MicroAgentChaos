@@ -9,9 +9,9 @@ RANK_FIELDS = {"layers": ("layer_rank", "layer_order"), "types": ("fault_rank", 
                "services": ("service_rank", "service_order")}
 
 
-def ranking_metrics(rows, dimension):
+def ranking_metrics(rows, dimension, *, rank_field=None):
     eligible = [r for r in rows if r.get("true_" + dimension)]
-    key, _ = RANK_FIELDS[dimension]
+    key = rank_field or RANK_FIELDS[dimension][0]
     acc, avg = _topk_metrics(eligible, key)
     return {"n": len(eligible), "ACC@K": acc, "AVG@N": avg,
             "MRR": sum(1 / r[key] for r in eligible if r.get(key, 0) > 0) / len(eligible) if eligible else None,
@@ -73,6 +73,10 @@ def evaluate(rows, breakdowns=True):
             "salvaged": sum(bool(r.get("salvaged")) for r in rows),
             "token_usage": token_metrics(rows),
             "unlabeled_layers": len(rows) - len(labeled), "unlabeled_types": len(rows) - len(typed)}
+    raw_rows = [row for row in rows if "raw_layer_rank" in row]
+    if raw_rows:
+        result["raw_layer_ranking"] = ranking_metrics(raw_rows, "layers", rank_field="raw_layer_rank")
+        result["raw_fault_type_ranking"] = ranking_metrics(raw_rows, "types", rank_field="raw_fault_rank")
     if breakdowns:
         result["breakdowns"] = {field: {value: evaluate([r for r in rows if r.get(field, "") == value], False)
                                       for value in sorted({r.get(field, "") for r in rows})}

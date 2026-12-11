@@ -31,7 +31,7 @@ def _admit(state, edits, limit):
 
 
 def _evidence_units(source, state, rows):
-    table = state.get("evidence")
+    table = state.get("evidence") if "evidence" in source else None
     references = defaultdict(list)
     for original, row in rows:
         for role in EVIDENCE_ROLES:
@@ -57,21 +57,43 @@ def _evidence_units(source, state, rows):
         yield [(table, eid, record), *references[eid]]
 
 
-def _memory_units(memory, state):
+def _memory_units(memory, state, summarize):
     if not memory:
         return
     nodes, pairs = {}, []
+    table = state.get("evidence", {})
     view = {**memory, "nodes": nodes, "pairs": pairs}
     attach = (state, "hypotheses", view)
-    for pair in memory["pairs"]:
-        yield [attach, *((nodes, key, memory["nodes"][key]) for key in pair["ids"]),
+
+    def references(target, ids):
+        for eid in ids:
+            if eid in table:
+                yield [(target, None, eid)]
+            elif summarize is not None and (excerpt := summarize(eid)):
+                yield [(state, "evidence", table), (table, eid, {"summary": excerpt}),
+                       (target, None, eid)]
+
+    for original in memory["pairs"]:
+        added = [key for key in original["ids"] if key not in nodes]
+        unique = {key: [] for key in original.get("unique_evidence", {})}
+        pair = {**original, "shared_evidence": [], "unique_evidence": unique}
+        yield [attach, *((nodes, key, {**memory["nodes"][key], "evidence_ids": []}) for key in added),
                (pairs, None, pair)]
+        if not pairs or pairs[-1] is not pair:
+            continue
+        for key in added:
+            yield from references(nodes[key]["evidence_ids"], memory["nodes"][key]["evidence_ids"])
+        yield from references(pair["shared_evidence"], original.get("shared_evidence", ()))
+        for key, ids in original.get("unique_evidence", {}).items():
+            yield from references(unique[key], ids)
     for key, node in memory["nodes"].items():
         if key not in nodes:
-            yield [attach, (nodes, key, node)]
+            yield [attach, (nodes, key, {**node, "evidence_ids": []})]
+            if key in nodes:
+                yield from references(nodes[key]["evidence_ids"], node["evidence_ids"])
 
 
-def pack_state(source, memory, limit):
+def pack_state(source, memory, limit, *, summarize=None):
     """Alternate ranked evidence and hypothesis units. Either may use all remaining space."""
     if limit < 2:
         raise ValueError("--state-budget 至少为 2 个字符，以容纳空 JSON 对象")
@@ -95,7 +117,7 @@ def pack_state(source, memory, limit):
             rows.append((original, row))
 
     evidence = _evidence_units(source, state, rows)
-    hypotheses = _memory_units(memory, state)
+    hypotheses = _memory_units(memory, state, summarize)
     for units in zip_longest(evidence, hypotheses):
         for edits in units:
             if edits:

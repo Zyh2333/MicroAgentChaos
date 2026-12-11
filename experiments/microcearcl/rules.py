@@ -163,7 +163,7 @@ def contract():
     return "\n".join(lines)
 
 
-def type_contract():
+def type_contract(*, qualify_labels=True):
     """Mechanism plus typical phenomena for every declared type.
 
     The rest (counter-signatures, boundaries, distinctions) is left to the
@@ -176,6 +176,7 @@ def type_contract():
             signature = type_signature(layer, kind)
             if not signature:
                 continue
-            lines.append(f"{layer.lower()}_{kind}：{signature['description']}")
+            label = f"{layer.lower()}_{kind}" if qualify_labels else kind
+            lines.append(f"{label}：{signature['description']}")
             lines.append("  典型现象: " + "；".join(signature.get("phenomena") or ()))
     return "\n".join(lines)

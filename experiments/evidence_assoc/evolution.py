@@ -13,13 +13,13 @@ activity states from the rendered state:
 Selection is reproducible, including capped sampling, and uses no model calls.
 """
 from collections import defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import combinations
 from math import comb
 from random import Random
 
-from .propositions import assess
+from .propositions import control_evidence_ids
 from .schema import PropositionState, Relation
 from .view import (DEFAULT_MAX_PROPOSITIONS, EVIDENCE_ROLES, evaluate_propositions,
                    independent_adjacency, independent_candidates, producer_label,
@@ -28,7 +28,6 @@ from .view import (DEFAULT_MAX_PROPOSITIONS, EVIDENCE_ROLES, evaluate_propositio
 ACTIVE = "ACTIVE"
 DORMANT = "DORMANT"
 ARCHIVED = "ARCHIVED"
-REFUTED = PropositionState.REFUTED.value
 DEFAULT_COMBINATION_SIZE = 2
 DEFAULT_MAX_COMBINATIONS = 20000
 
@@ -55,10 +54,10 @@ class Selection:
 def _state_ids(state, graph):
     """Evidence ids rendered by one ``graph_state`` call."""
     found = set(state.get("evidence") or ())
-    if "evidence" not in state:
-        for row in state.get("propositions") or ():
-            for role in EVIDENCE_ROLES:
-                for record in row.get(role) or ():
+    for row in state.get("propositions") or ():
+        for role in EVIDENCE_ROLES:
+            for record in row.get(role) or ():
+                if isinstance(record, dict):
                     found.add(record.get("id"))
     overview = state.get("overview") or {}
     for row in overview.get("largest_bundles") or ():
@@ -76,63 +75,56 @@ def _state_ids(state, graph):
     return {item for item in found if item in graph.observations}
 
 
-def _decision_signature(propositions):
-    states = {p.rule: p.state for p in propositions}
-    vetoes = {rule for p in propositions for rule in p.cf_refuted}
-    return states, vetoes
-
-
 def _decision_test(propositions, graph):
-    """Compare only the rules whose citations a removal actually touches.
+    """Test verdict changes by deleting citations while holding the graph fixed."""
+    support_by_rule = {}
+    controls_by_rule = {}
+    witnesses = defaultdict(list)
+    cited_by = defaultdict(set)
+    for proposition in propositions:
+        # An unresolved rule cannot gain support or an independent control by
+        # deleting citations. A supported rule changes only if all support is lost.
+        if proposition.state == PropositionState.UNRESOLVED.value:
+            continue
+        rule = proposition.rule
+        support = frozenset(proposition.evidence_ids)
+        references = support
+        if proposition.state == PropositionState.REFUTED.value:
+            support &= graph.observations.keys()
+            controls = frozenset(control_evidence_ids(proposition.claims)) & graph.observations.keys()
+            controls_by_rule[rule] = controls
+            references = support | controls
+        support_by_rule[rule] = support
+        for evidence_id in references:
+            cited_by[evidence_id].add(rule)
 
-    ``assess`` derives each rule's state from that rule's own claim group, so a
-    removal can only change the signature of rules citing a removed id; the
-    untouched rules keep their baseline verdicts.
-    """
-    by_layer = defaultdict(list)
-    for p in propositions:
-        by_layer[p.layer].extend(p.claims)
-    # The graph is fixed for one ``select`` call, so independence verdicts can
-    # be memoized: every removal combination re-asks the same evidence pairs,
-    # and ``semantic`` dominates the cost of ``assess``.
     @lru_cache(maxsize=None)
     def indep(a, b):
         return graph.independent(a, b)
 
-    baseline = {layer: _decision_signature(assess(graph, claims, indep))
-                for layer, claims in by_layer.items()}
-    # evidence id -> the layer's claims citing it, so a removal re-assesses only
-    # those claims instead of the whole (possibly hundreds of claims) layer.
-    cited_by = {layer: defaultdict(list) for layer in by_layer}
-    for layer, claims in by_layer.items():
-        for claim in claims:
-            for evidence_id in set(claim.evidence_ids) | set(claim.control_ids):
-                cited_by[layer][evidence_id].append(claim)
-    references = {layer: set(index) for layer, index in cited_by.items()}
-
     @lru_cache(maxsize=None)
-    def layer_changed(layer, removed):
-        touched = {}
-        for evidence_id in removed:
-            for claim in cited_by[layer].get(evidence_id, ()):
-                touched[id(claim)] = claim  # one entry per claim, not per citation
-        filtered = [replace(claim, evidence_ids=[i for i in claim.evidence_ids if i not in removed],
-                            control_ids=[i for i in claim.control_ids if i not in removed])
-                    for claim in touched.values()]
-        old_states, old_vetoes = baseline[layer]
-        for proposition in assess(graph, filtered, indep):
-            if old_states.get(proposition.rule) != proposition.state:
-                return True
-            if proposition.rule in old_vetoes and proposition.state != REFUTED:
-                return True
-        return False
+    def rule_changed(rule, removed):
+        support = support_by_rule[rule]
+        if rule not in controls_by_rule:
+            return support <= removed
+        # A refutation survives as long as one independent pair survives.
+        # Reuse pairs found for earlier combinations before searching again.
+        if any(removed.isdisjoint(pair) for pair in witnesses[rule]):
+            return False
+        controls = controls_by_rule[rule] - removed
+        for anchor in support - removed:
+            for control in controls:
+                if indep(anchor, control):
+                    witnesses[rule].append((anchor, control))
+                    return False
+        return True
 
     def changed(removed):
-        for layer, ids in references.items():
-            affected = removed & ids
-            if affected and layer_changed(layer, affected):
-                return True
-        return False
+        removed_by_rule = defaultdict(set)
+        for evidence_id in removed:
+            for rule in cited_by.get(evidence_id, ()):
+                removed_by_rule[rule].add(evidence_id)
+        return any(rule_changed(rule, frozenset(ids)) for rule, ids in removed_by_rule.items())
 
     return changed
 

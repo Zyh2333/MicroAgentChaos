@@ -140,7 +140,8 @@ class CounterfactualGraphAgent(CounterfactualAgent):
             cf_rules=cf_rules, control_rules=control_rules,
             selection=selection, include_ids=True)
         state["state_view"] = self.state_view
-        state = graph_budget.pack_state(state, memory_view, budget)
+        state = graph_budget.pack_state(
+            state, memory_view, budget, summarize=lambda eid: self._evidence_summary(eid, 320))
         activity = self.activity.refresh(
             state, graph, propositions=ranked, selection=selection, round_no=round_no,
             protected_ids=protected)
@@ -254,6 +255,14 @@ class CounterfactualGraphAgent(CounterfactualAgent):
         nodes, errors = self._prepare_memory(args, [args] if name == "submit_layer" else ())
         clean_args = {k: v for k, v in args.items() if k != "hypotheses"}
         result = self._dispatch_graph(name, clean_args, allowed)
+        if (name in self.registry.readers or name == "read_evidence") and isinstance(result, dict):
+            acquired = self._evidence_ids_of(result)
+            prior = result.get("duplicate_of")
+            if result.get("redundant"):
+                prior = self.ledger.exact.get((name, self.ledger._canonical(clean_args)))
+            if prior and not acquired:
+                acquired, _ = self._resolve([prior])
+            self._graph().hypothesis_memory.record_acquisition(acquired)
         return self._memory_feedback(result, nodes, errors)
 
     def _dispatch_graph(self, name, args, allowed=None):
@@ -307,9 +316,9 @@ class CounterfactualGraphAgent(CounterfactualAgent):
         if fresh:
             activity.on_new_observation(fresh)
 
-    def _evidence_summary(self, evidence_id):
+    def _evidence_summary(self, evidence_id, limit=160):
         observation = self._graph().observations.get(evidence_id)
-        return summary(observation, 160) if observation is not None else None
+        return summary(observation, limit) if observation is not None else None
 
     @staticmethod
     def _collect_evidence(value):

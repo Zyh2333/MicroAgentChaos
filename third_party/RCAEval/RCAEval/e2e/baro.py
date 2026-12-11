@@ -52,12 +52,14 @@ def baro(
         ranks.append((col, score))
 
     ranks = sorted(ranks, key=lambda x: x[1], reverse=True)
-    ranks = [x[0] for x in ranks]
 
-    return {
+    result = {
         "node_names": normal_df.columns.to_list(),
-        "ranks": ranks,
+        "ranks": [name for name, _ in ranks],
     }
+    if kwargs.get("return_scores", False):
+        result["scores"] = dict(ranks)
+    return result
     
     
 def _mm_has_traces(dataset):

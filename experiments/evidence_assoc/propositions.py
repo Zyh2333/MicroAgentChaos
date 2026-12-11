@@ -97,6 +97,11 @@ def _unique(values):
     return out
 
 
+def control_evidence_ids(claims):
+    return _unique(i for claim in claims if claim.kind in (CF, CONTROL)
+                   for i in claim.control_ids + claim.evidence_ids)
+
+
 def assess(graph, claims, indep=None):
     """Turn flat claims into propositions with graph-derived strength.
 
@@ -143,8 +148,7 @@ def assess(graph, claims, indep=None):
                 counts[entity] += 1
         subjects = tuple(name for name, _ in counts.most_common(3))
 
-        controls = _unique([i for claim in group if claim.kind in (CF, CONTROL)
-                            for i in claim.control_ids + claim.evidence_ids])
+        controls = control_evidence_ids(group)
         controls_known = [i for i in controls if i in all_ids]
         independent_control = None
         if known and controls_known:
