@@ -31,7 +31,8 @@ LOGGED_UNKNOWN = ("degree_budget", "temporal_cycle", "same_scope_conflict")
 
 
 class EvidenceGraphBridge:
-    def __init__(self, sample, policy=None, degree_budget=6, event_sink=None, context=None):
+    def __init__(self, sample, policy=None, degree_budget=6, event_sink=None, context=None,
+                 capture_changes=False):
         self.sample = sample
         self.event_sink = event_sink
         self.context = context
@@ -44,7 +45,9 @@ class EvidenceGraphBridge:
         self.ingested = set()
         self.last_sync = 0
         self.last_fresh_ids = []
-        if event_sink is not None:
+        self.last_edge_changes = []
+        self.capture_changes = capture_changes
+        if event_sink is not None or capture_changes:
             self.associator.graph.observe(self._graph_event)
 
     def _topology(self):
@@ -68,6 +71,10 @@ class EvidenceGraphBridge:
                 "sync_index": self.sync_index, "tool": self.tool}
 
     def _graph_event(self, event):
+        if (self.capture_changes and event["type"] == "edge"
+                and event["op"] in ("add", "retract")
+                and event["relation"] in ("SAME", "DEPENDENT")):
+            self.last_edge_changes.append(event)
         if self.event_sink is None:
             return
         if event.get("type") == "unknown" and event.get("reason") not in LOGGED_UNKNOWN:
@@ -79,16 +86,20 @@ class EvidenceGraphBridge:
         """Attribute subsequent agent-side events to this tool call."""
         self.tool = name
 
-    def record(self, event):
+    def record(self, event, *, tool=None):
         """Emit one agent-side event (claim outcomes, layer support)."""
         if self.event_sink is not None:
-            self.event_sink(self._stamp(dict(event)))
+            stamped = self._stamp(event)
+            if tool is not None:
+                stamped["tool"] = tool
+            self.event_sink(stamped)
 
     def sync(self, evidence, tool=None):
         """Ingest evidence records registered since the last sync."""
         if self.sample.metric_trace_only and tool == "read_traces" and self.associator.topology is None:
             self.associator.topology = self._topology()
         self.last_fresh_ids = []
+        self.last_edge_changes = []
         fresh = {}
         for evidence_id, fact in (evidence or {}).items():
             if evidence_id in self.ingested or not isinstance(fact, dict):

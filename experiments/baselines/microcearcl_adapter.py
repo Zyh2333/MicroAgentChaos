@@ -3,9 +3,12 @@ import json
 from threading import Lock
 from time import perf_counter
 
+from experiments.microcearcl.llm import completion_usages
+from experiments.microcearcl.registry import Registry
 from experiments.microcearcl.rules import LAYERS
 from experiments.microcearcl.service_io import SERVICE_DATASETS
 from experiments.microcearcl.utils.conversation_log import error_info
+from experiments.microcearcl.utils.transcript_budget import bounded
 
 from .microcearcl_data import Telemetry
 from .microcearcl_fault_domains import diagnose_domains
@@ -56,6 +59,29 @@ class BudgetExhausted(RuntimeError):
     pass
 
 
+class ServiceObservationTools:
+    """Use MicroCEARCL's service readers and evidence registry for one sample."""
+
+    def __init__(self, sample):
+        self.registry = Registry(sample)
+        self.names = (*self.registry.readers, "read_evidence")
+        self.schemas = self.registry.schemas(keep=self.names)
+        self.lock = Lock()
+
+    def invoke(self, name, arguments):
+        if name not in self.names:
+            return '{"error":"unknown observation tool"}'
+        with self.lock:
+            try:
+                output = self.registry.invoke(name, arguments)
+                preview = output if output.get("duplicate_of") else bounded(output)
+                return json.dumps(preview, ensure_ascii=False, allow_nan=False)
+            except (ValueError, TypeError, KeyError) as exc:
+                return json.dumps({"error": str(exc)}, ensure_ascii=False)
+            except Exception as exc:
+                return json.dumps({"error": type(exc).__name__, "note": "数据工具失败；此结果不支持排除"})
+
+
 class DiagnosisSession:
     def __init__(self, backend, args, emit):
         self.backend = backend
@@ -73,9 +99,8 @@ class DiagnosisSession:
         self.artifacts = {}
 
     def complete(self, phase, messages, tools=None, *, reserve=0, optional=False,
-                 enforce_round_budget=False, agent=None, thinking_budget=None):
+                 enforce_round_budget=False, agent=None):
         correlation = {"agent": agent} if agent is not None else {}
-        request_options = {} if thinking_budget is None else {"thinking_budget": thinking_budget}
         with self.lock:
             if enforce_round_budget and self.rounds + reserve >= self.max_rounds:
                 if optional:
@@ -83,12 +108,12 @@ class DiagnosisSession:
                 raise BudgetExhausted("model round budget exhausted")
             self.rounds += 1
             turn = self.rounds
-            self.emit("llm_request", {"round": turn, "phase": phase, **correlation, **request_options, "messages": messages,
+            self.emit("llm_request", {"round": turn, "phase": phase, **correlation, "messages": messages,
                                       "tools": tools, "message_chars": [
                                           len(message.get("content") or "") for message in messages]})
         started = perf_counter()
         try:
-            message, metadata = self.backend.complete(messages, tools, **request_options)
+            message, metadata = self.backend.complete(messages, tools)
         except Exception as exc:
             with self.lock:
                 failure = {"round": turn, "phase": phase, **correlation, "error": error_info(exc),
@@ -98,23 +123,26 @@ class DiagnosisSession:
                 self.emit("llm_error", failure)
             raise
         elapsed = perf_counter() - started
-        usage = metadata.get("usage") or {}
         with self.lock:
-            prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
-            if any(isinstance(usage.get(key), int) for key in ("prompt_tokens", "completion_tokens", "total_tokens")):
-                self.usage["usage_rounds"] += 1
-            if isinstance(prompt, int):
-                cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-                self.usage["prompt_tokens"] += prompt
-                self.usage["cached_tokens"] += cached
-                self.usage["uncached_prompt_tokens"] += max(0, prompt - cached)
-                self.max_prompt_tokens = max(self.max_prompt_tokens or 0, prompt)
-            self.usage["completion_tokens"] += completion or 0
-            self.usage["total_tokens"] += usage.get("total_tokens") or ((prompt or 0) + (completion or 0))
-            self.usage["reasoning_tokens"] += (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+            for usage in completion_usages(metadata):
+                self._record_usage(usage or {})
             self.emit("llm_response", {"round": turn, "phase": phase, **correlation, "message": message,
                                        "elapsed_seconds": elapsed, **metadata})
         return message
+
+    def _record_usage(self, usage):
+        prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if any(isinstance(usage.get(key), int) for key in ("prompt_tokens", "completion_tokens", "total_tokens")):
+            self.usage["usage_rounds"] += 1
+        if isinstance(prompt, int):
+            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            self.usage["prompt_tokens"] += prompt
+            self.usage["cached_tokens"] += cached
+            self.usage["uncached_prompt_tokens"] += max(0, prompt - cached)
+            self.max_prompt_tokens = max(self.max_prompt_tokens or 0, prompt)
+        self.usage["completion_tokens"] += completion or 0
+        self.usage["total_tokens"] += usage.get("total_tokens") or ((prompt or 0) + (completion or 0))
+        self.usage["reasoning_tokens"] += (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
 
     def ask(self, phase, prompt, context, *, limit_context=True, **kwargs):
         serialized = json.dumps(context, ensure_ascii=False, allow_nan=False)

@@ -91,6 +91,8 @@ class ResumeBatch:
                               "sample_mapping": str(self.mapping_path.relative_to(self.out))})
         for path in (self.folder / identity["conversation_jsonl"],
                      self.folder / identity["conversation_log"],
+                     artifact.with_suffix(".propositions.json"),
+                     artifact.with_suffix(".verify.jsonl"),
                      artifact.with_suffix(".graph_events.jsonl")):
             path.unlink(missing_ok=True)
 

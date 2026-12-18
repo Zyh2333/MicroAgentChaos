@@ -28,6 +28,13 @@ def _ids(values, field):
     return list(dict.fromkeys(values))
 
 
+class RepeatedVerificationEvidence(ValueError):
+    def __init__(self, evidence_ids, needed_observation):
+        super().__init__("本次引用全部折叠为原证据包内已有的 SAME 观测，假设仍待验证。")
+        self.evidence_ids = evidence_ids
+        self.needed_observation = needed_observation
+
+
 class HypothesisMemory:
     def __init__(self, nodes=None):
         self.nodes = {}
@@ -52,16 +59,9 @@ class HypothesisMemory:
     def commit(self, nodes):
         """Contract confirmed nodes after the enclosing action succeeds."""
         changed = {key: node for key, node in nodes.items() if node != self.nodes.get(key)}
-        for key, node in changed.items():
+        for key in changed:
             self.last_id = max(self.last_id, int(key[1:]))
-            if node["status"] != "confirmed":
-                continue
-            for rule in node["supports"]:
-                roles = self.proposition_evidence.setdefault(rule, {})
-                for edge in node["evidence"]:
-                    ids = roles.setdefault(edge["role"], [])
-                    if edge["id"] not in ids:
-                        ids.append(edge["id"])
+        self._promote(self.proposition_evidence, changed.values())
         self.nodes = {key: node for key, node in nodes.items() if node["status"] != "confirmed"}
         self._initial_evidence = {
             key: self._initial_evidence.get(key, {edge["id"] for edge in node["evidence"]})
@@ -69,23 +69,63 @@ class HypothesisMemory:
         }
         return changed
 
-    def revised(self, updates, graph, allowed_rules, round_no):
-        """Apply each valid update to a copy and report rejected entries separately."""
+    @staticmethod
+    def _promote(proposition_evidence, nodes):
+        for node in nodes:
+            if node["status"] != "confirmed":
+                continue
+            for rule in node["supports"]:
+                roles = proposition_evidence.setdefault(rule, {})
+                for edge in node["evidence"]:
+                    ids = roles.setdefault(edge["role"], [])
+                    if edge["id"] not in ids:
+                        ids.append(edge["id"])
+
+    def projected_proposition_evidence(self, nodes):
+        projected = deepcopy(self.proposition_evidence)
+        self._promote(projected, nodes)
+        return projected
+
+    def revised(self, updates, graph, allowed_rules, round_no, questions=None, *, discards=None):
+        """Stage valid updates and collect zero-score question responses for commit."""
         if not isinstance(updates, list):
             return None, [{"message": "hypotheses 必须为数组"}]
         nodes = deepcopy(self.nodes)
         errors = []
+        answered = set()
         for index, update in enumerate(updates):
             try:
+                # Expectation drafts always get their H IDs from the memory.
+                if (questions is not None and isinstance(update, dict)
+                        and (update.get("id") is None or "question_id" in update
+                             or "expectations" in update)):
+                    generated, discard = questions.hypotheses(update, graph, allowed_rules)
+                    qid = update.get("question_id")
+                    if qid in answered:
+                        raise ValueError(f"{qid} 本次已回填")
+                    if discard is not None and discards is not None:
+                        discards[qid] = discard
+                    for draft in generated:
+                        self._apply_update(nodes, draft, graph, allowed_rules, round_no,
+                                           origin=draft["origin"])
+                    if qid is not None:
+                        answered.add(qid)
+                    continue
                 self._apply_update(nodes, update, graph, allowed_rules, round_no)
             except ValueError as exc:
                 error = {"index": index, "message": str(exc)}
                 if isinstance(update, dict) and isinstance(update.get("id"), str):
                     error["id"] = update["id"]
+                if questions is not None and isinstance(update, dict) and isinstance(update.get("question_id"), str):
+                    error["question_id"] = update["question_id"]
+                if isinstance(exc, RepeatedVerificationEvidence):
+                    error.update(code="repeated_verification_evidence", outcome="unknown",
+                                 evidence_ids=exc.evidence_ids,
+                                 needed_observation=exc.needed_observation)
                 errors.append(error)
         return nodes, errors
 
-    def _apply_update(self, nodes, update, graph, allowed_rules, round_no):
+    def _apply_update(self, nodes, update, graph, allowed_rules, round_no, *, origin=None):
         if not isinstance(update, dict):
             raise ValueError("hypotheses 的每项必须是对象")
         ids = _ids(update.get("evidence_ids"), "evidence_ids")
@@ -103,7 +143,9 @@ class HypothesisMemory:
         if key is None:
             if not statement or role != "basis":
                 raise ValueError("新假设需要 statement 和 basis 依据，更新请提供已有 id")
-            key = next((k for k, n in nodes.items() if n["statement"] == statement), None)
+            key = next((k for k, n in nodes.items() if n["statement"] == statement
+                        and (origin is None or (n.get("origin") or {}).get("question_id")
+                             == origin.get("question_id"))), None)
             if key is None:
                 next_id = max((int(k[1:]) for k in nodes), default=0)
                 key = f"H{max(self.last_id, next_id) + 1:04d}"
@@ -120,6 +162,16 @@ class HypothesisMemory:
         if node is None:
             node = {"id": key, "statement": statement, "created_round": round_no,
                     "status": "pending", "supports": {}, "evidence": []}
+        if origin is not None:
+            node["origin"] = origin
+        prediction = node.get("origin") or {}
+        if role != "basis" and prediction.get("question_id") is not None:
+            baseline = prediction.get("baseline_evidence_ids", prediction.get("evidence_ids", ()))
+            earlier = {(graph.bundle_of(eid), graph.class_of(eid)) for eid in baseline
+                       if eid in graph.observations}
+            if all((graph.bundle_of(eid), graph.class_of(eid)) in earlier for eid in ids):
+                raise RepeatedVerificationEvidence(
+                    ids, prediction.get("needed_observation", prediction.get("observable", "")))
         previous = {(e["id"], e["role"]) for e in node["evidence"]}
         additions = [i for i in ids if (i, role) not in previous]
         if role != "basis" and additions:
@@ -236,7 +288,11 @@ class HypothesisMemory:
         def compact(key):
             n = self.nodes[key]
             direct, candidates, decisive = display[key]
+            origin = n.get("origin") or {}
             return {"statement": n["statement"][:240], "status": n["status"],
+                    **({"question_id": origin["question_id"]} if origin.get("question_id") else {}),
+                    **({"needed_observation": origin["needed_observation"][:240]}
+                       if origin.get("needed_observation") else {}),
                     "propositions": list(n["supports"]),
                     "evidence_ids": evidence_order(direct | candidates, decisive, 3)}
 

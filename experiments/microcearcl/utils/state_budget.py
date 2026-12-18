@@ -1,12 +1,13 @@
 """Pack the graph object sent in a round under one serialized-character limit."""
 from collections import defaultdict
-from itertools import zip_longest
 
 from experiments.evidence_assoc.view import EVIDENCE_ROLES
 from .transcript_budget import size
 
 
 POLICY = "shared_graph_json_v1"
+QUESTIONS_POLICY = "shared_graph_json_v2"
+MAX_VISIBLE_GRAPH_QUESTIONS = 3
 
 
 def _admit(state, edits, limit):
@@ -30,7 +31,7 @@ def _admit(state, edits, limit):
     return False
 
 
-def _evidence_units(source, state, rows):
+def _evidence_units(source, state, rows, records):
     table = state.get("evidence") if "evidence" in source else None
     references = defaultdict(list)
     for original, row in rows:
@@ -44,8 +45,8 @@ def _evidence_units(source, state, rows):
 
     groups = source.get("overview", {})
     overview = {group: [] for group in groups}
-    for group, records in groups.items():
-        for record in records:
+    for group, entries in groups.items():
+        for record in entries:
             edits = [(state, "overview", overview), (overview[group], None, record)]
             if table is not None and "id" in record:
                 references[record["id"]].extend(edits)
@@ -53,25 +54,42 @@ def _evidence_units(source, state, rows):
                 yield edits
 
     # The contribution view's evidence table already has the M2 ranking.
-    for eid, record in source.get("evidence", {}).items():
-        yield [(table, eid, record), *references[eid]]
+    for eid in source.get("evidence", {}):
+        if (edits := records([eid])) is not None:
+            yield [*edits, *references[eid]]
 
 
-def _memory_units(memory, state, summarize):
+def _record_edits(state, table, evidence, summarize, class_of, ids):
+    edits = []
+    representatives = ({class_of(eid): eid for eid, row in table.items() if "same_as" not in row}
+                       if class_of is not None else {})
+    for eid in dict.fromkeys(ids):
+        if eid in table:
+            continue
+        root = class_of(eid) if class_of is not None else eid
+        representative = representatives.get(root)
+        record = {"same_as": representative} if representative else evidence.get(eid)
+        if record is None and summarize is not None and (excerpt := summarize(eid)):
+            record = {"summary": excerpt}
+        if record is None:
+            return None
+        edits.extend(((state, "evidence", table), (table, eid, record)))
+        representatives.setdefault(root, eid)
+    return edits
+
+
+def _memory_units(memory, state, records):
     if not memory:
         return
     nodes, pairs = {}, []
-    table = state.get("evidence", {})
     view = {**memory, "nodes": nodes, "pairs": pairs}
     attach = (state, "hypotheses", view)
 
     def references(target, ids):
         for eid in ids:
-            if eid in table:
-                yield [(target, None, eid)]
-            elif summarize is not None and (excerpt := summarize(eid)):
-                yield [(state, "evidence", table), (table, eid, {"summary": excerpt}),
-                       (target, None, eid)]
+            edits = records([eid])
+            if edits is not None:
+                yield [*edits, (target, None, eid)]
 
     for original in memory["pairs"]:
         added = [key for key in original["ids"] if key not in nodes]
@@ -93,8 +111,60 @@ def _memory_units(memory, state, summarize):
                 yield from references(nodes[key]["evidence_ids"], node["evidence_ids"])
 
 
-def pack_state(source, memory, limit, *, summarize=None):
-    """Alternate ranked evidence and hypothesis units. Either may use all remaining space."""
+def _change_units(changes, state, records):
+    changes = changes or {}
+    new, edges, questions = [], {}, {}
+    edge_data = changes.get("edges", {})
+
+    def question_units():
+        for qid, question in changes.get("questions", {}).items():
+            if len(questions) >= MAX_VISIBLE_GRAPH_QUESTIONS:
+                break
+            compact = dict(question)
+            unique_examples = compact.pop("unique_examples", {})
+            edge_id = question.get("edge_id")
+            edge = edge_data.get(edge_id)
+            ids = list(question["evidence_ids"])
+            if edge is not None:
+                ids.extend((edge["from"], edge["to"]))
+            edits = records(ids)
+            if edits is None:
+                continue
+            if edge is not None:
+                edits.extend(((state, "edges", edges), (edges, edge_id, edge)))
+            yield [*edits, (state, "questions", questions), (questions, qid, compact)]
+            if qid in questions:
+                examples = {}
+                for rule, eid in unique_examples.items():
+                    if (edits := records([eid])) is not None:
+                        yield [*edits, (compact, "unique_examples", examples), (examples, rule, eid)]
+
+    def observations():
+        for eid in changes.get("observations", ()):
+            if (edits := records([eid])) is not None:
+                yield [*edits, (state, "new", new), (new, None, eid)]
+
+    def edge_units():
+        for eid, edge in edge_data.items():
+            if eid not in edges and (edits := records((edge["from"], edge["to"]))) is not None:
+                yield [*edits, (state, "edges", edges), (edges, eid, edge)]
+
+    yield from _interleave((question_units(), observations(), edge_units()))
+
+
+def _interleave(lanes):
+    pending = list(lanes)
+    while pending:
+        for lane in list(pending):
+            edits = next(lane, None)
+            if edits is None:
+                pending.remove(lane)
+            else:
+                yield edits
+
+
+def pack_state(source, memory, limit, *, summarize=None, changes=None, class_of=None):
+    """Interleave evidence, hypotheses and graph changes under one JSON limit."""
     if limit < 2:
         raise ValueError("--state-budget 至少为 2 个字符，以容纳空 JSON 对象")
     state = {}
@@ -106,7 +176,8 @@ def pack_state(source, memory, limit, *, summarize=None):
     counts = dict.fromkeys(("active", "dormant", "archived", "protected", "selected"), source["records"])
     _admit(state, [(state, "activity", counts)], limit)
     _admit(state, [(state, "propositions", [])], limit)
-    if "evidence" in source and not _admit(state, [(state, "evidence", {})], limit):
+    if ("evidence" in source or changes is not None) and not _admit(
+            state, [(state, "evidence", {})], limit):
         return state
 
     rows = []
@@ -116,12 +187,19 @@ def pack_state(source, memory, limit, *, summarize=None):
         if "propositions" in state and _admit(state, [(state["propositions"], None, row)], limit):
             rows.append((original, row))
 
-    evidence = _evidence_units(source, state, rows)
-    hypotheses = _memory_units(memory, state, summarize)
-    for units in zip_longest(evidence, hypotheses):
-        for edits in units:
-            if edits:
-                _admit(state, edits, limit)
+    table = state.get("evidence", {})
+    evidence = source.get("evidence", {})
+
+    def records(ids):
+        return _record_edits(state, table, evidence, summarize, class_of, ids)
+
+    lanes = [_evidence_units(source, state, rows, records), _memory_units(memory, state, records)]
+    if changes is not None:
+        lanes.append(_change_units(changes, state, records))
+        start = source.get("round", 0) % len(lanes)
+        lanes = lanes[start:] + lanes[:start]
+    for edits in _interleave(lanes):
+        _admit(state, edits, limit)
 
     for original, row in rows:
         omitted = original.get("omitted", 0) + len(original["support"]) - len(row["support"])

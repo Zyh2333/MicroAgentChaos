@@ -6,13 +6,14 @@ merges the delta through ``process_response``.  A tool-call round can therefore
 advance the ledger directly, without spending a separate tool-free turn on a
 JSON submission.
 """
-from ..utils import worklist
-from ..utils.check_observations import check
+from ..utils import assess_layer, worklist
+from ..utils.check_observations import cf_review_gaps, check
 from ..utils.finish_diagnosis import ValidationErrors
 from ..utils.process_response import run as process_response
 
 NAME = 'submit_layer'
 DESCRIPTION = ('提交一个故障层的增量判断：内部完成来源核验、规则复核并合并到 ledger。'
+               'CF 核查失败时保留已核验的支持，并在 cf_errors 或 cf_gaps 中反馈。'
                '每次调用只提交一个层；同一轮可多次调用以推进多个层。')
 
 ENTRY = {'type': 'object',
@@ -41,12 +42,15 @@ PARAMETERS = {
     'controls': {'type': 'array', 'items': ENTRY},
     'cf': {'type': 'array', 'items': CF_ENTRY},
     'support_state': {'type': 'string', 'enum': ['present', 'absent', 'unknown']},
-    'support_coverage_ids': {'type': 'array', 'items': {'type': 'string'}},
+    'support_coverage_ids': {'type': 'array', 'items': {'type': 'string'},
+                             'description': '仅用于 support_state=absent，填写覆盖范围的原始记录 ID'},
+    'unknown_rules': {'type': 'array', 'items': {'type': 'string'},
+                      'description': '已经核查但证据仍不足以判断的本层 R 或 C 规则 ID'},
     'explanation': {'type': 'string'},
     'stage1_complete': {'type': 'boolean'},
 }
 DELTA_FIELDS = ('layer', 'support', 'contradictions', 'controls', 'cf', 'support_state',
-                'support_coverage_ids', 'expectation', 'explanation')
+                'support_coverage_ids', 'unknown_rules', 'expectation', 'explanation')
 
 
 def _objects(value):
@@ -58,22 +62,19 @@ def _field(entries, name):
             if isinstance(entry.get(name), str) and entry[name].strip()]
 
 
-def _id_list(entries, name):
-    return [eid for entry in entries for eid in (entry.get(name) or [])
-            if isinstance(eid, str) and eid.strip()]
-
-
 def _unique(values):
     return list(dict.fromkeys(values))
 
 
-def _review_arguments(arguments):
-    """Build the internal check payload from one submit_layer delta."""
+def _review_arguments(arguments, prior):
+    """Review R and C first so a CF citation cannot block the base review."""
     support = _objects(arguments.get('support'))
     contradictions = _objects(arguments.get('contradictions'))
     controls = _objects(arguments.get('controls'))
-    cf = _objects(arguments.get('cf'))
     evidence = support + contradictions + controls
+    coverage = arguments.get('support_coverage_ids', [])
+    if assess_layer.support_state_for(prior, arguments)[0] != 'absent':
+        coverage = []
     return {
         'layer': arguments.get('layer'),
         'hypothesis': arguments.get('hypothesis', ''),
@@ -81,26 +82,8 @@ def _review_arguments(arguments):
         'rule_ids': _unique(_field(support + contradictions, 'rule_id')),
         'evidence_ids': _unique(_field(evidence, 'evidence_id')),
         'control_ids': _unique(_field(controls, 'evidence_id')),
-        'cf_rule_ids': _unique(_field(cf, 'rule_id')),
-        'cf_evidence_ids': _unique(_id_list(cf, 'evidence_ids')),
-        'cf_control_ids': _unique(_id_list(cf, 'control_ids')),
-        'cf_coverage_ids': _unique(_id_list(cf, 'coverage_evidence_ids')),
-        'support_coverage_ids': [eid for eid in (arguments.get('support_coverage_ids') or [])
-                                 if isinstance(eid, str)],
+        'support_coverage_ids': coverage,
     }
-
-
-def _delta(arguments):
-    """Copy the delta and give optional CF arrays their documented empty default."""
-    delta = {key: arguments[key] for key in DELTA_FIELDS if key in arguments}
-    entries = delta.get('cf')
-    if isinstance(entries, list):
-        delta['cf'] = [
-            {**entry, **{field: entry.get(field) or []
-                         for field in ('evidence_ids', 'control_ids', 'coverage_evidence_ids')}}
-            if isinstance(entry, dict) else entry
-            for entry in entries]
-    return delta
 
 
 def _failure(agent, layer, message, code='layer_delta_invalid', review=None):
@@ -120,19 +103,22 @@ def run(agent, arguments, stage):
         return _failure(agent, layer, 'layer 必须来自规则注册表')
     if not any(key in arguments for key in
                ('support', 'support_state', 'contradictions', 'controls', 'cf',
-                'support_coverage_ids', 'stage1_complete')):
+               'support_coverage_ids', 'unknown_rules', 'stage1_complete')):
         return _failure(agent, layer,
                         '提交至少需要 support/support_state/cf 等字段之一；'
                         '未评估层写 support: []')
     try:
-        review = check(agent.registry, layer, _review_arguments(arguments), stage)
+        prior = agent.assessments.get(layer) or {}
+        review = check(agent.registry, layer, _review_arguments(arguments, prior), stage)
     except (ValueError, TypeError, KeyError) as exc:
         return _failure(agent, layer, str(exc), code='review_invalid')
-    payload = {'assessments': [_delta(arguments)]}
+    delta = {key: arguments[key] for key in DELTA_FIELDS if key in arguments}
+    payload = {'assessments': [delta]}
     if 'stage1_complete' in arguments:
         payload['stage1_complete'] = arguments['stage1_complete']
+    initial_cf_gaps = cf_review_gaps(review)
     try:
-        result = process_response(agent, payload)
+        result = process_response(agent, payload, review=review)
     except ValidationErrors as exc:
         failure = _failure(agent, layer, exc.errors[0].get('message', '提交校验失败'),
                            review=review)
@@ -140,6 +126,7 @@ def run(agent, arguments, stage):
         return failure
     except (ValueError, TypeError, KeyError) as exc:
         return _failure(agent, layer, str(exc), review=review)
+    review['gaps'] = [gap for gap in review['gaps'] if gap not in initial_cf_gaps] + cf_review_gaps(review)
     round_no = len(agent.history)
     update = next((item for item in result.get('assessments', [])
                    if item.get('layer') == layer), {})
@@ -166,6 +153,8 @@ def run(agent, arguments, stage):
         'optional_rules': update.get('optional_rules', []),
         'cf_states': update.get('cf_states', {}),
         'veto_by': update.get('veto_by', []),
+        'cf_errors': update.get('cf_errors', []),
+        'cf_gaps': update.get('cf_gaps', []),
         'gaps': update.get('gaps', []),
         'review_gaps': review.get('gaps', []),
         'pruning': result.get('pruning'),

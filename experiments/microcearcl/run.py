@@ -14,7 +14,8 @@ from .graph_agent import CounterfactualGraphAgent
 from .evaluation import evaluate, evaluate_services, projection
 from .io import ROOT, TOPOLOGY_MODES, FAULT_MODES, discover, load_sample, truth, write_json
 from .reporting import summarize, write_sublogs
-from .llm import ChatBackend, ReplayBackend
+from .llm import ChatBackend, MAX_OUTPUT_TOKENS, REASONING_EFFORT, ReplayBackend
+from .rules import LAYERS
 from .service_io import SERVICE_DATASETS, SERVICE_TOPOLOGY_MODES, discover_services, load_service_sample
 from .utils.conversation_log import ConversationLog, error_info
 from .utils.graph_events import GraphEventLog
@@ -34,8 +35,11 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
     dataset = "MARBLEBench" if args.dataset == "MAR" else args.dataset
     application = SERVICE_DATASETS.get(dataset)
     service_level = application is not None
+    fault_layer = getattr(args, "fault_layer", None)
     data_root = ROOT / "benchmark/data"
     if service_level:
+        if fault_layer is not None:
+            raise ValueError("--fault-layer 适用于 MDOC、MAR 和 MARBLEBench")
         if getattr(args, "topology_file", None):
             raise ValueError("服务级入口的拓扑来自标签命名空间内的 trace，请省略 --topology-file")
         root = Path(args.root) if args.root else data_root / "MicroCERCL/abnormal"
@@ -49,21 +53,52 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
         discovered = discover(root, args.topology_modes, args.fault_modes)
     if not discovered:
         raise ValueError("没有可用的带标签 sample；检查 --root 和样本筛选参数")
+    other_layers = []
+    if fault_layer is not None:
+        matching = []
+        for case in discovered:
+            if fault_layer in truth(case.label)[0]:
+                matching.append(case)
+            else:
+                other_layers.append(case)
+        discovered = matching
+        if not discovered and not getattr(args, "resume_from", None):
+            raise ValueError(f"当前筛选条件下没有包含故障层级 {fault_layer} 的样本")
     skip_unhit = not service_level and getattr(args, 'skip_unhit_samples', True)
     cases, skipped = (discovered, []) if service_level else select_hit_samples(discovered, skip_unhit)
     output_dataset = "MAR" if dataset == "MARBLEBench" else dataset
     agent_name = getattr(args, "agent", "react")
     graph_agent = agent_name == "graph"
     m3 = getattr(args, "m3", False)
+    resume_sources = getattr(args, 'resume_from', None)
+    resumed_batch = ResumeBatch(resume_sources, output_dataset) if resume_sources else None
+    prior_variant = (resume_utils.batch_variant(resumed_batch.mapping_path, resumed_batch.mapping)
+                     if resumed_batch else None)
+    graph_questions = getattr(args, "graph_questions", None)
+    if graph_questions is None:
+        graph_questions = bool((prior_variant or {}).get("graph_questions"))
+    verify_graph = getattr(args, "verify_graph", None)
+    if verify_graph is None:
+        verify_graph = (bool((prior_variant or {}).get("verify_graph")) if resumed_batch else
+                        False and graph_agent and m3 and args.backend == "llm" and baseline_method is None)
     dimensions = ("services",) if service_level else ("layers", "types")
     evaluate_rows = evaluate_services if service_level else evaluate
     if m3 and not graph_agent:
         raise ValueError("--m3 需要 --agent graph")
+    if graph_questions and (not graph_agent or not m3 or baseline_method is not None):
+        raise ValueError("--graph-questions 需要 --agent graph --m3")
+    if verify_graph and (not graph_agent or baseline_method is not None):
+        raise ValueError("--verify-graph 需要 --agent graph")
     variant = {"agent": agent_name}
     if graph_agent:
         variant = {"agent": "graph", "state_view": getattr(args, "state_view", "semantic"),
+                   "workflow_version": CounterfactualGraphAgent.workflow_version,
                    "project_transcript": getattr(args, "project_transcript", False), "m3": m3,
                    "state_budget": getattr(args, "state_budget", 12000), "state_budget_policy": graph_budget.POLICY}
+        if verify_graph:
+            variant["verify_graph"] = True
+        if graph_questions:
+            variant.update(graph_questions=True, state_budget_policy=graph_budget.QUESTIONS_POLICY)
     if graph_agent and variant["state_budget"] < 2:
         raise ValueError("--state-budget 至少为 2 个字符")
     if service_level:
@@ -78,35 +113,46 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
         variant = {"agent": method, "backend": args.backend, **baseline_method.variant(args)}
         if service_level:
             variant["target"] = "services"
-    resume_sources = getattr(args, 'resume_from', None)
-    resumed_batch = ResumeBatch(resume_sources, output_dataset) if resume_sources else None
-    if resumed_batch and resume_utils.batch_variant(resumed_batch.mapping_path, resumed_batch.mapping) != variant:
-        raise ValueError("续跑目标的方法或诊断配置不同，请为新配置创建独立批次")
+    if args.backend == "llm":
+        variant.update(reasoning_effort=REASONING_EFFORT, max_completion_tokens=args.max_tokens)
     sampling_count = getattr(args, "sampling_count", None)
     samples_from = getattr(args, "samples_from", None)
-    if samples_from and (sampling_count is not None or resumed_batch):
-        raise ValueError("--samples-from 不能与 --sampling-count 或 --resume-from 同用")
-    sample_selection = None
+    if samples_from and resumed_batch:
+        raise ValueError("原地续跑只需 --resume-from 指向要续跑的批次，请从命令中移除 --samples-from")
+    if samples_from and sampling_count is not None:
+        raise ValueError("--samples-from 不能与 --sampling-count 同用")
+    sample_selection = saved_mapping = None
     if resumed_batch:
         sample_selection = resumed_batch.mapping.get("sample_selection")
         if sampling_count is not None and sampling_count != (sample_selection or {}).get("sampling_count"):
             raise ValueError("--sampling-count 与原批次记录不一致，请为新的抽样创建独立批次")
         if sample_selection is not None:
-            cases = cases_from_mapping(resumed_batch.mapping, cases, dataset=output_dataset, data_root=root)
+            saved_mapping = resumed_batch.mapping
     elif samples_from:
         path = Path(samples_from)
         if path.is_dir():
             path /= "mapping.json"
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        cases = cases_from_mapping(payload, cases, dataset=output_dataset, data_root=root)
-        sample_selection = payload.get("sample_selection", {"sampling_count": None})
-    elif sampling_count is not None:
+        saved_mapping = json.loads(path.read_text(encoding="utf-8"))
+        sample_selection = saved_mapping.get("sample_selection", {"sampling_count": None})
+    if saved_mapping is not None:
+        # Resolve saved entries outside the requested layer without requiring injection hits for them.
+        cases = cases_from_mapping(saved_mapping, cases + other_layers, dataset=output_dataset, data_root=root)
+        if other_layers:
+            excluded_paths = {case.path for case in other_layers}
+            selected = [case for case in cases if case.path not in excluded_paths]
+            if samples_from and len(selected) != len(cases):
+                if not selected:
+                    raise ValueError(f"--samples-from 名单中没有包含故障层级 {fault_layer} 的样本")
+                sample_selection = {**sample_selection, "sampling_count": None}
+            cases = selected
+    elif not resumed_batch and sampling_count is not None:
         if not 0 < sampling_count <= len(cases):
             raise ValueError(f"--sampling-count 必须大于零且不超过符合筛选条件的样本数（{len(cases)}）")
         cases = random.sample(cases, sampling_count)
         sample_selection = {"sampling_count": sampling_count}
     planned_cases = cases if sample_selection is not None else None
 
+    print("config:" + "\n" + str(variant))
     resume_info, resume_skipped = None, []
     if getattr(args, 'resume', False) or getattr(args, 'resume_from', None):
         resume_root = results_log.out_root(output_dataset, method)
@@ -114,7 +160,8 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
             output_dataset,
             output_root=resume_root if getattr(args, 'resume', False) else None,
             sources=getattr(args, 'resume_from', None),
-            only_success=getattr(args, 'resume_retry_failed', False), variant=variant)
+            only_success=getattr(args, 'resume_retry_failed', False), variant=variant,
+            target_mapping=resumed_batch.mapping_path if resumed_batch else None)
         cases, resume_skipped = resume_utils.filter_cases(cases, root, output_dataset, index)
         resume_info = resume_utils.summary(index)
         print(f"Resume: {resume_info['executed_samples']} executed sample keys from "
@@ -141,6 +188,10 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
         tag = f"{method.lower()}_{args.backend}_{args.evidence_mode}_{output_dataset}"
     if not args.tag and graph_agent:
         tag += f"_{variant['state_view']}" + ("_zip" if variant["project_transcript"] else "") + ("_m3" if m3 else "")
+        if verify_graph:
+            tag += "_verify"
+        if graph_questions:
+            tag += "_questions"
     if resumed_batch:
         tag = resumed_batch.tag
     targets = "service" if service_level else "layer,fault_type"
@@ -176,7 +227,7 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                                      (entry["topology_mode"], entry["fault_mode"]))}
         print(f"Sample mapping: {mapping_path}")
         selection = {'discovered': len(discovered), 'selected': len(cases), 'skipped': len(skipped),
-                     'limit': args.limit, 'skip_unhit_samples': skip_unhit,
+                     'limit': args.limit, 'fault_layer': fault_layer, 'skip_unhit_samples': skip_unhit,
                      'sampling_count': sample_selection['sampling_count'] if sample_selection else None,
                      'resume': resume_info, 'resume_skipped': len(resume_skipped)}
         if planned_cases is not None:
@@ -220,6 +271,8 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                 save_results()
             conversation = ConversationLog(artifact)
             graph_events = GraphEventLog(artifact)
+            propositions_path = artifact.with_suffix(".propositions.json")
+            agent = None
             result, error = {}, None
             read_seconds = None
             try:
@@ -236,6 +289,7 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                         commit_every=args.commit_every,
                         graph_event_sink=graph_events.write,
                         state_view=getattr(args, "state_view", "semantic"), m3=m3,
+                        verify_graph=verify_graph, graph_questions=graph_questions,
                         state_budget=getattr(args, "state_budget", 12000),
                         project_transcript=getattr(args, "project_transcript", False),
                         context_budget=getattr(args, "context_budget", 24000),
@@ -252,6 +306,11 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                         graph_event_sink=graph_events.write)
                 def checkpoint(value):
                     write_json(artifact, {**value, "sample_metadata": identity, "sample_mapping": mapping_relative})
+                    trace = getattr(agent, "proposition_trace", None)
+                    if (trace is not None and value["termination"] == "running"
+                            and trace.sequence != getattr(checkpoint, "proposition_sequence", -1)):
+                        write_json(propositions_path, trace.document(value["termination"]))
+                        checkpoint.proposition_sequence = trace.sequence
                     last = next(iter(value.get("trajectory", [])[-1:]), {})
                     progress = (last.get('round', 0), value['stage'], value['termination'])
                     if progress != getattr(checkpoint, "last_progress", None):
@@ -274,6 +333,9 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                       f"in {location['function']} (see conversation log)", flush=True)
                 if read_seconds is None:
                     read_seconds = time.perf_counter() - started
+            trace = getattr(agent, "proposition_trace", None)
+            if trace is not None:
+                write_json(propositions_path, trace.document(result["termination"]))
             # Evaluation metadata is attached only after the agent returns.
             # A budget-exhausted run may still carry a salvaged last ordering.
             diagnosis = result.get("diagnosis") or {}
@@ -297,10 +359,15 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                    "truncations": (result.get("context") or {}).get("truncations", 0),
                    "unexplained_reason": diagnosis.get("unexplained_reason"),
                    "salvaged": bool(diagnosis.get("salvaged")),
+                   **({"fallback_candidates": diagnosis["fallback_candidates"]}
+                      if "fallback_candidates" in diagnosis else {}),
                    "timing": {"read": read_seconds, **result.get("timing", {}), "total": time.perf_counter() - started},
                    "artifact": str(artifact.relative_to(out)),
                    "conversation_jsonl": str(conversation.jsonl_path.relative_to(out)),
                    "conversation_log": str(conversation.text_path.relative_to(out)),
+                   **({"proposition_trace": str(propositions_path.relative_to(out))} if trace is not None else {}),
+                   "verify_jsonl": (str(conversation.verify_jsonl_path.relative_to(out))
+                                    if conversation.verify_jsonl_path.is_file() else None),
                    "graph_events_log": (str(graph_events.path.relative_to(out))
                                         if graph_events.path.is_file() else None)}
             if service_level:
@@ -335,7 +402,7 @@ def run_batch(args, backend_factory=None, *, baseline_method=None):
                     "layer_order": layer_order, "fault_order": fault_order,
                     "layer_rank": best_rank(layer_order, gt_layers), "fault_rank": best_rank(fault_order, gt_types),
                 })
-                if method in ("GALA", "RCLAgent-V2"):
+                if method in ("GALA", "RCLAgent-V2", "OpenRCA"):
                     raw_layers = diagnosis.get("raw_layer_order", [])
                     raw_types = diagnosis.get("raw_fault_order", [])
                     row.update(raw_layer_order=raw_layers, raw_fault_order=raw_types,
@@ -395,7 +462,8 @@ def parser(*, service_only=False, description=None, comparison=False, offline=Fa
         ap.add_argument("--model")
         ap.add_argument("--base-url")
         ap.add_argument("--timeout", type=float, default=300)
-        ap.add_argument("--max-tokens", type=int, default=8192)
+        ap.add_argument("--max-tokens", type=int, default=MAX_OUTPUT_TOKENS,
+                        help="单次模型请求的输出 token 上限，含推理和正文（默认及最高 %(default)s）")
         ap.add_argument("--max-rounds", type=int, default=32)
         ap.add_argument("--max-tool-calls", type=int, default=100)
     ap.add_argument("--tag")
@@ -406,6 +474,9 @@ def parser(*, service_only=False, description=None, comparison=False, offline=Fa
     ap.add_argument("--fault-modes", nargs="+", choices=(*FAULT_MODES, "unrecorded"),
                     default=None if service_only else list(FAULT_MODES),
                     help="故障持续模式；传统样本未记录时使用 unrecorded")
+    if not service_only:
+        ap.add_argument("--fault-layer", type=str.upper, choices=LAYERS,
+                        help="MDOC/MAR 仅选择标签包含指定故障层级的样本")
     if not offline:
         ap.add_argument("--baseline", help="可选，同条件正常 sample，用于请求处理延迟对照")
         ap.add_argument('--topology-file', help='MDOC/MAR 可选的节点区域/CIDR 元数据 JSON；服务级拓扑由 trace 提供')
@@ -439,6 +510,10 @@ def parser(*, service_only=False, description=None, comparison=False, offline=Fa
                     help="实验选项，默认关闭；将历史工具结果折叠为证据引用")
     ap.add_argument("--m3", action=argparse.BooleanOptionalAction, default=False,
                     help="graph agent 保存跨轮假设，并按含命题的子图重叠率引导取证")
+    ap.add_argument("--graph-questions", action=argparse.BooleanOptionalAction, default=None,
+                    help="展示证据图增量并用有出处的预期生成 M3 假设")
+    ap.add_argument("--verify-graph", action=argparse.BooleanOptionalAction, default=None,
+                    help="从第二次提交起复核图中的证据边，LLM 的 graph + M3 配置默认开启")
     return ap
 
 
@@ -447,8 +522,14 @@ def validate_args(ap, args):
         ap.error("--backend replay 需要 --replay")
     if args.backend != "offline" and min(args.max_rounds, args.max_tool_calls, args.timeout, args.max_tokens) <= 0:
         ap.error("预算和 timeout 必须大于零")
+    if args.backend == "llm" and args.max_tokens > MAX_OUTPUT_TOKENS:
+        ap.error(f"--max-tokens 不能超过 {MAX_OUTPUT_TOKENS}")
     if args.m3 and args.agent != "graph":
         ap.error("--m3 需要 --agent graph")
+    if getattr(args, "graph_questions", False) and (args.agent != "graph" or not args.m3):
+        ap.error("--graph-questions 需要 --agent graph --m3")
+    if getattr(args, "verify_graph", False) and args.agent != "graph":
+        ap.error("--verify-graph 需要 --agent graph")
     if args.commit_every is not None and args.commit_every < 0:
         ap.error("--commit-every 不能为负数（0 表示关闭周期检查点）")
     if args.m2_combination_size < 1 or args.m2_max_combinations < 1:

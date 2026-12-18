@@ -68,9 +68,21 @@ def _ranking_basis(agent, args, candidates):
             'gaps': gaps}
 
 
-def run(agent, args):
+def run(agent, args, *, fallback_candidates=None):
     errors, validated = [], []
-    candidates, excluded, unsupported, states, parked, skipped = _layer_sets(agent)
+    strict, excluded, unsupported, states, parked, skipped = _layer_sets(agent)
+    graph = getattr(agent, 'verify_candidate_worklist', False)
+    fallback = fallback_candidates is not None
+    if graph and not fallback:
+        strict = agent._strict_candidates()
+    candidates = fallback_candidates if fallback else strict
+    evidence_stage = None if fallback or graph else 2
+    evidence_source = '已读取的原始记录' if evidence_stage is None else '第二阶段原始记录'
+    observations = agent._graph().observations if graph else None
+
+    def evidence_exists(eid, stage):
+        return raw_fact(agent.registry, eid, stage=stage) and (not graph or eid in observations)
+
     order_field = getattr(agent.registry, 'order_field', 'layer_order')
     types = getattr(agent.registry, 'types', TYPES)
     order = args.get(order_field)
@@ -84,15 +96,20 @@ def run(agent, args):
     not_candidate = [x for x in order if x not in candidates]
     if not_candidate:
         errors.append(_error(
-            f'{order_field}_not_candidate', f'{order_field} 只能包含有支持的候选',
+            f'{order_field}_not_candidate', f'{order_field} 只能包含本次诊断的候选',
             field=order_field, layers=not_candidate, candidates=candidates,
             excluded_layers=excluded, unsupported_layers=unsupported, parked_layers=parked))
+    if graph and not fallback:
+        missing = [layer for layer in candidates if layer not in order]
+        if missing:
+            errors.append(_error(f'{order_field}_incomplete', f'{order_field} 须包含全部 Stage 1 候选',
+                                 missing=missing))
 
     diagnoses = args.get('diagnoses', [] if order_field == 'service_order' else None)
     if not isinstance(diagnoses, list):
         errors.append(_error('diagnoses_type', 'diagnoses 必须为数组', field='diagnoses'))
         diagnoses = []
-    seen = set()
+    seen, submitted_types = set(), set()
     for index, diagnosis in enumerate(diagnoses):
         prefix = {'diagnosis_index': index}
         if not isinstance(diagnosis, dict):
@@ -102,14 +119,17 @@ def run(agent, args):
         key = f'{layer}/{kind}'
         prefix.update({'diagnosis': key, 'layer': layer, 'fault_type': kind})
         if not isinstance(layer, str) or layer not in candidates:
-            errors.append(_error('diagnosis_layer', '诊断层必须是 candidate 且出现在 layer_order 中',
+            errors.append(_error('diagnosis_layer', '诊断层必须来自本次诊断的候选',
                                  candidates=candidates, layer_order=order, **prefix))
         elif layer not in order:
             errors.append(_error('diagnosis_layer_order', '诊断层必须出现在 layer_order 中',
                                  candidates=candidates, layer_order=order, **prefix))
-        if not isinstance(kind, str) or kind not in types.get(layer, ()):
+        allowed_types = types.get(layer, ()) if isinstance(layer, str) else ()
+        if not isinstance(kind, str) or kind not in allowed_types:
             errors.append(_error('diagnosis_type_unknown', '类型必须来自该候选层的已知类型',
-                                 allowed_types=list(types.get(layer, ())), **prefix))
+                                 allowed_types=list(allowed_types), **prefix))
+        else:
+            submitted_types.add((layer, kind))
         if key in seen:
             errors.append(_error('diagnosis_duplicate', '同一 layer/fault_type 不能重复', **prefix))
         seen.add(key)
@@ -123,16 +143,20 @@ def run(agent, args):
         if absent:
             errors.append(_error('evidence_unknown', '诊断引用了不存在的证据 ID',
                                  evidence_ids=absent, actual_stage=agent.stage, **prefix))
-        raw_ids = [eid for eid in ids if raw_fact(agent.registry, eid, stage=2)]
-        staged_out = [eid for eid in ids if eid not in absent and not raw_fact(agent.registry, eid, stage=2)]
-        if not raw_ids:
+        raw_ids = [eid for eid in ids if evidence_exists(eid, evidence_stage)]
+        staged_out = [eid for eid in ids if eid not in absent and eid not in raw_ids]
+        if graph and staged_out:
+            errors.append(_error('evidence_not_in_graph', '引用须为证据图中带来源的已读原始记录',
+                                 field='evidence_ids', evidence_ids=staged_out, **prefix))
+        if not graph and not raw_ids:
             errors.append(_error(
-                'evidence_stage', '细分类须至少引用一条第二阶段新记录（类型判别签名）',
+                'evidence_stage', f'细分类须至少引用一条{evidence_source}（类型判别签名）',
                 evidence_ids=ids, actual_stage=agent.stage,
                 evidence_stages={eid: _evidence_stage(agent.registry, eid) for eid in ids}, **prefix))
-        if staged_out:
+        if not graph and staged_out:
             errors.append(_error(
                 'evidence_stage_mixed',
+                '以下引用不是已读取的原始记录' if fallback else
                 '以下引用不是第二阶段原始记录；Stage 1 记录请移到 corroboration_evidence_ids',
                 evidence_ids=staged_out,
                 evidence_stages={eid: _evidence_stage(agent.registry, eid) for eid in staged_out}, **prefix))
@@ -149,18 +173,27 @@ def run(agent, args):
                                  'corroboration 引用了不存在的证据 ID',
                                  evidence_ids=corr_absent, **prefix))
         corr_staged = [eid for eid in corroboration if eid not in corr_absent
-                       and not raw_fact(agent.registry, eid, stage=1)]
+                       and not evidence_exists(eid, None if fallback or graph else 1)]
         if corr_staged:
-            errors.append(_error('corroboration_stage',
+            errors.append(_error('evidence_not_in_graph' if graph else 'corroboration_stage',
+                                 '旁证须为证据图中带来源的已读原始记录' if graph else
+                                 'corroboration_evidence_ids 只接受已读取的原始记录' if fallback else
                                  'corroboration_evidence_ids 只接受 Stage 1 原始记录',
-                                 evidence_ids=corr_staged, actual_stage=agent.stage,
+                                 field='corroboration_evidence_ids', evidence_ids=corr_staged,
+                                 actual_stage=agent.stage,
                                  evidence_stages={eid: _evidence_stage(agent.registry, eid)
                                                   for eid in corr_staged}, **prefix))
-        if raw_ids and (not isinstance(diagnosis.get('explanation'), str)
-                        or not diagnosis['explanation'].strip()):
+        explanation = diagnosis.get('explanation')
+        if (graph or raw_ids) and (not isinstance(explanation, str) or not explanation.strip()):
             errors.append(_error('explanation', '须提供基于所引用观测的简短解释',
                                  evidence_ids=raw_ids, **prefix))
-        if kind in BOUNDARY_TYPES:
+        if graph and 'boundary_evidence_ids' in diagnosis:
+            boundary = diagnosis['boundary_evidence_ids']
+            if not isinstance(boundary, list) or any(not isinstance(eid, str)
+                                                    or not evidence_exists(eid, None) for eid in boundary):
+                errors.append(_error('evidence_not_in_graph', '边界引用须为证据图中带来源的已读原始记录',
+                                     field='boundary_evidence_ids', **prefix))
+        elif not graph and isinstance(kind, str) and kind in BOUNDARY_TYPES:
             boundary = diagnosis.get('boundary_evidence_ids')
             if not isinstance(boundary, list) or not boundary:
                 errors.append(_error(
@@ -168,39 +201,88 @@ def run(agent, args):
                     field='boundary_evidence_ids', actual_stage=agent.stage, **prefix))
                 boundary = []
             for eid in boundary:
-                fact = raw_fact(agent.registry, eid, stage=2)
-                tool = agent.registry.evidence.get(eid, {}).get('tool')
-                if not fact or tool != 'compare_presence':
+                fact = raw_fact(agent.registry, eid, stage=evidence_stage) if isinstance(eid, str) else None
+                if not fact or fact.get('tool') != 'compare_presence':
                     errors.append(_error(
-                        'boundary_evidence', 'boundary_evidence_ids 须为第二阶段的 compare_presence 记录',
-                        evidence_id=eid, tool=tool, actual_stage=agent.stage, **prefix))
+                        'boundary_evidence', 'boundary_evidence_ids 须引用 compare_presence 的' + evidence_source,
+                        evidence_id=eid, tool=fact.get('tool') if fact else None,
+                        actual_stage=agent.stage, **prefix))
         if all(e.get('diagnosis') != key for e in errors):
             validated.append({**diagnosis, 'corroboration_evidence_ids': corroboration,
                               'basis': 'llm_inference', 'validation': 'provenance_only'})
 
-    if errors:
+    if graph and not fallback:
+        missing = [{'layer': layer, 'fault_type': kind} for layer in candidates
+                   for kind in types.get(layer, ()) if (layer, kind) not in submitted_types]
+        if missing:
+            errors.append(_error('diagnoses_incomplete', '须在一次提交中覆盖全部候选层的全部类型', missing=missing))
+    if graph and isinstance(args.get('ranking_basis'), dict):
+        controls = args['ranking_basis'].get('control_evidence_ids', [])
+        if isinstance(controls, list):
+            missing = [eid for eid in controls if not isinstance(eid, str) or not evidence_exists(eid, None)]
+            if missing:
+                errors.append(_error('evidence_not_in_graph', '排序证据须为证据图中带来源的已读原始记录',
+                                     field='ranking_basis.control_evidence_ids', evidence_ids=missing))
+    if errors and (not fallback or any('diagnosis_index' not in error for error in errors)):
         raise ValidationErrors(errors)
     basis = _ranking_basis(agent, args, candidates)
-    if diagnoses:
+    if validated:
         status = 'Explained'
     elif order:
         status = 'Partial'
     else:
         status = 'Unexplained'
     reason = None
-    if not candidates:
-        reason = _unexplained_reason(states)
-    elif not order:
-        reason = 'CandidatesUnranked'
+    if not order:
+        reason = 'CandidatesUnranked' if strict else _unexplained_reason(states)
     agent.final = {order_field: order, "diagnoses": validated,
-                   "fault_order": [f"{d['layer'].lower()}_{d['fault_type']}" for d in diagnoses],
+                   "fault_order": [f"{d['layer'].lower()}_{d['fault_type']}" for d in validated],
                    "ranking_basis": basis,
                    "explanation": args.get("explanation"),
                    "diagnostic_status": status, "unexplained_reason": reason,
-                   "candidate_layers": candidates, "excluded_layers": excluded,
+                   "candidate_layers": strict, "excluded_layers": excluded,
                    "unsupported_layers": unsupported,
                    "parked_layers": parked, "skipped_layers": skipped,
                    "ranking_gaps": basis['gaps']}
+    if fallback:
+        agent.final.update(fallback_candidates=candidates, salvaged=True,
+                           salvage_reason='round_budget_exhausted', validation_errors=errors)
+    return agent.final
+
+
+def budget_ranking(agent, payload, candidates):
+    """Keep usable entries from the extra ranking-only submission."""
+    def ranking(values, labels):
+        if not isinstance(values, list):
+            return []
+        return list(dict.fromkeys(labels[key] for value in values
+                                  if isinstance(value, str)
+                                  and (key := value.strip().casefold()) in labels))
+
+    order_field = agent.registry.order_field
+    order = ranking(payload.get(order_field), {layer.casefold(): layer for layer in candidates})
+    labels = {}
+    for layer in candidates:
+        for kind in agent.registry.types.get(layer, ()):
+            label = f"{layer.lower()}_{kind}"
+            labels.update({label.casefold(): (layer, kind), f"{layer}:{kind}".casefold(): (layer, kind)})
+    faults = payload.get("fault_order")
+    if not isinstance(faults, list) and isinstance(payload.get("diagnoses"), list):
+        faults = [f"{item.get('layer')}:{item.get('fault_type')}" for item in payload["diagnoses"]
+                  if isinstance(item, dict)]
+    faults = ranking(faults, labels)
+    if not (order or faults):
+        return None
+
+    _, excluded, unsupported, _, parked, skipped = _layer_sets(agent)
+    agent.final = {order_field: order,
+                   "fault_order": [f"{layer.lower()}_{kind}" for layer, kind in faults],
+                   "diagnoses": [{"layer": layer, "fault_type": kind} for layer, kind in faults],
+                   "diagnostic_status": "Partial", "candidate_layers": agent._strict_candidates(),
+                   "excluded_layers": excluded, "unsupported_layers": unsupported,
+                   "parked_layers": parked, "skipped_layers": skipped,
+                   "fallback_candidates": candidates, "fallback_round": agent.round_no,
+                   "salvaged": True, "salvage_reason": "round_budget_exhausted"}
     return agent.final
 
 

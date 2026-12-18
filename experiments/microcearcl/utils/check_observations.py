@@ -26,7 +26,7 @@ def _recent_records(registry, stage, limit=8):
     return '、'.join(ids[-limit:]) or '（当前阶段没有可引用记录）'
 
 
-def _rows(registry, ids, stage, field='evidence_ids'):
+def review_rows(registry, ids, stage, field='evidence_ids'):
     if not isinstance(ids, list) or any(not isinstance(eid, str) for eid in ids):
         raise ValueError('证据字段必须为记录 ID 数组')
     # A tool-level id whose result carried no records is not expandable; name the
@@ -48,6 +48,17 @@ def _rows(registry, ids, stage, field='evidence_ids'):
     return rows
 
 
+def cf_review_gaps(review):
+    gaps = []
+    if not review['cf_rules']:
+        gaps.append('未复核 CF 必要性签名（cf_rule_ids）')
+    if review['cf_evidence'] and not review['cf_controls']:
+        gaps.append('CF 证据缺少匹配对照')
+    if review['cf_evidence'] and not review['cf_coverage']:
+        gaps.append('CF 证据缺少覆盖引用；absent 只能记为 unknown')
+    return gaps
+
+
 def check(registry, layer, args, stage):
     if layer not in registry.layers:
         raise ValueError('未知故障域')
@@ -60,29 +71,23 @@ def check(registry, layer, args, stage):
         for rid in values:
             if rid not in allowed:
                 raise ValueError(f'{rid} 不属于 {layer} 的 {name} 范围')
-    rows = _rows(registry, args.get('evidence_ids', []), stage)
-    comparison = _rows(registry, args.get('control_ids', []), stage)
-    cf_evidence = _rows(registry, args.get('cf_evidence_ids', []), stage)
-    cf_controls = _rows(registry, args.get('cf_control_ids', []), stage)
-    cf_coverage = _rows(registry, args.get('cf_coverage_ids', []), stage)
-    support_coverage = _rows(registry, args.get('support_coverage_ids', []), stage,
-                             'support_coverage_ids')
+    rows = review_rows(registry, args.get('evidence_ids', []), stage)
+    comparison = review_rows(registry, args.get('control_ids', []), stage)
+    cf_evidence = review_rows(registry, args.get('cf_evidence_ids', []), stage)
+    cf_controls = review_rows(registry, args.get('cf_control_ids', []), stage)
+    cf_coverage = review_rows(registry, args.get('cf_coverage_ids', []), stage)
+    support_coverage = review_rows(registry, args.get('support_coverage_ids', []), stage,
+                                   'support_coverage_ids')
     gaps = []
     for field in ('hypothesis', 'expectation'):
         if not args.get(field, '').strip():
             gaps.append('缺少 ' + field)
     if not rules:
         gaps.append('未标注 R 支持规则（rule_ids）')
-    if not cf_rules:
-        gaps.append('未复核 CF 必要性签名（cf_rule_ids）')
     if not rows:
         gaps.append('缺少实际观测引用')
     if not comparison:
         gaps.append('未提供对照引用；是否足以支持假设需 LLM 说明')
-    if cf_evidence and not cf_controls:
-        gaps.append('CF 证据缺少匹配对照')
-    if cf_evidence and not cf_coverage:
-        gaps.append('CF 证据缺少覆盖引用；absent 只能记为 unknown')
     lookup = registry.rules
     result = {'layer': layer, 'stage': stage, 'hypothesis': args.get('hypothesis'),
         'expectation': args.get('expectation'),
@@ -93,5 +98,6 @@ def check(registry, layer, args, stage):
         'support_coverage': support_coverage,
         'gaps': gaps, 'validation': 'provenance_and_completeness',
         'semantic_verdict': '由 LLM 根据原文与对照判断，不由日志模板判定'}
+    gaps.extend(cf_review_gaps(result))
     registry.verifications.append(result)
     return result

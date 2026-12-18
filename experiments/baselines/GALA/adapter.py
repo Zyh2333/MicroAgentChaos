@@ -28,10 +28,6 @@ def agent(backend, args, service_level):
     return BaselineAgent(backend, args, service_level, partial(method, args=args), direct_domains=not service_level)
 
 
-def thinking_budget(args):
-    return args.max_tokens // 2 if args.backend == "llm" else None
-
-
 def dependency_traces(telemetry):
     mesh = list(mesh_traces(telemetry.sample, span_references=True))
     if any(trace.spans[a].service != trace.spans[b].service for trace in mesh for a, b in trace.edges):
@@ -67,8 +63,7 @@ def discover_hypotheses(telemetry, session, args, *, domain_rules=""):
     report_rounds = int(session.max_rounds - session.rounds >= 4)
     reserve = 1 + report_rounds
     with progress_stage("Phase I hypothesis_fusion"):
-        priors, fusion = consolidate(session, telemetry, metrics, trace_ranks, reserve=reserve + 1,
-                                     thinking_budget=thinking_budget(args))
+        priors, fusion = consolidate(session, telemetry, metrics, trace_ranks, reserve=reserve + 1)
     native.update(hypothesis_fusion=fusion, fused_ranking=priors)
     if not priors:
         progress("Phase I hypothesis_fusion stopped reason=no_valid_fused_candidates")
@@ -124,12 +119,19 @@ def remediation_agent(session, diagnosis, native):
                               for row in native["investigation"]]}, session.context_budget)
         response = session.ask(
             "remediation",
-            'Generate a grounded incident_summary and action_recommendation containing three actions '
-            'in this order: immediate mitigation, permanent fix and prevention. Tie them to the diagnosed '
-            'mechanism and observed propagation. Return JSON with incident_summary and action_recommendation.',
+            'Summarize the diagnosed failure mechanism and its observed propagation. Provide one specific action '
+            'for immediate mitigation, one for permanent fix, and one for prevention, in that order. '
+            'Tie each action to the diagnosis or an observation. Include any supporting detail in the same string.\n'
+            'Return one JSON object with the exact fields and value types shown below.\n'
+            '{"incident_summary":"<grounded incident summary>","action_recommendation":'
+            '["<immediate mitigation>","<permanent fix>","<prevention>"]}\n'
+            'Replace the placeholders with nonempty text. action_recommendation must be an array of exactly '
+            'three strings. Do not wrap items in objects or add fields, Markdown fences, or surrounding prose.',
             context, enforce_round_budget=True)
     actions = response.get("action_recommendation")
     summary = response.get("incident_summary")
+    if isinstance(actions, list):
+        actions = [action.get("action") if isinstance(action, dict) else action for action in actions]
     if (isinstance(summary, str) and summary.strip() and isinstance(actions, list)
             and len(actions) == 3 and all(isinstance(action, str) and action.strip() for action in actions)):
         return {"incident_summary": summary, "action_recommendation": actions}
@@ -144,10 +146,21 @@ def diagnose_services(telemetry, session, _reserve, *, args):
     with progress_stage("Phase IV evidence_synthesis", "target=service"):
         synthesis = session.ask(
             "synthesis", ARBITRATION +
-            'Rank observed candidates. Prefer observed pods when the collected telemetry attributes '
-            'a mechanism to a pod. Return pod_order, service_order and fault_hypotheses.',
+            'Rank candidate services from most to least likely using their exact names from fused_ranking '
+            'or investigation. Preserve version and edge suffixes. Include ranked services in service_order '
+            'even when there is no corresponding pod in pod_order. Rank observed pods by exact name only '
+            'when the evidence attributes a mechanism to a pod.\n'
+            'Return one JSON object using the structure shown below.\n'
+            '{"pod_order":["<observed pod name>"],"service_order":["<candidate service name>"],'
+            '"fault_hypotheses":[{"service":"<candidate service name>","fault":"<mechanism>",'
+            '"confidence":0.0,"evidence_ids":[]}],"causal_chain":"<causal chain>",'
+            '"ranking_rationale":"<ranking rationale>"}\n'
+            'Both pod_order and service_order must be arrays of plain strings. Put only one exact name in '
+            'each ranking entry. Never put objects, scores, or explanations in either ranking array. '
+            'Put per-candidate metadata in fault_hypotheses. Use [] for an empty ranking. Before returning, '
+            'check that every entry in both ranking arrays is a string. Return JSON only.',
             synthesis_context(native), limit_context=False, reserve=int(native["remediation_reserved"]),
-            enforce_round_budget=True, thinking_budget=thinking_budget(args))
+            enforce_round_budget=True)
     pods = ordered_strings(synthesis.get("pod_order"), set(native["observed_pods"]))
     ordered = [*pods, *ordered_strings(synthesis.get("service_order"))]
     candidates = {entry["service"] for entry in [*native["fused_ranking"], *native["investigation"]]}
@@ -202,8 +215,7 @@ def diagnose_failure_layers_types(telemetry, session, *, args):
         context = synthesis_context(native)
         payload = session.ask(
             "synthesis_failure_layers_types", domain_synthesis_prompt(rules), context, limit_context=False,
-            reserve=int(native["remediation_reserved"]), enforce_round_budget=True,
-            thinking_budget=thinking_budget(args))
+            reserve=int(native["remediation_reserved"]), enforce_round_budget=True)
     raw_layer_order, raw_fault_order = raw_fault_rankings(payload)
     by_layer = dict.fromkeys(LAYERS, context["observations"])
     layers, order = layer_assessments(payload, by_layer)

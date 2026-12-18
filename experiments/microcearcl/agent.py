@@ -3,13 +3,14 @@ import json
 import hashlib
 import time
 from copy import deepcopy
+from .llm import completion_usages
 from .registry import Registry, CHECKS, DIAGNOSES, SUBMITS
 from .prompts import SYSTEM, SYSTEM_WITH_EVIDENCE_GRAPH, service_system
 from .rules import controls, counterfactuals, predictions
 from .utils import worklist
 from .utils.evidence_graph import EvidenceGraphBridge
 from .utils.process_response import run as process_response
-from .utils.finish_diagnosis import ValidationErrors, salvage
+from .utils.finish_diagnosis import ValidationErrors, run as finish_diagnosis, salvage
 from .utils.conversation_log import error_info, timestamp
 from .utils.transcript_budget import bounded, size as json_size
 
@@ -170,7 +171,7 @@ class CounterfactualAgent:
             turn.update(metadata)
             turn["assistant_message"] = deepcopy(message)
             usage = metadata.get("usage") or {}
-            self._record_usage(usage)
+            self._record_completion_usage(metadata)
             self._emit("llm_response", {"round": round_no, **exchange["response"]})
             if metadata.get("finish_reason") == "length" and not (message.get("tool_calls") or []):
                 # A truncated JSON submission is unparseable; ask for a one-layer delta
@@ -337,14 +338,84 @@ class CounterfactualAgent:
         return result
 
     def _finish(self, termination):
-        # Budget exhaustion still submits the last Stage-2 ordering.  The run is
-        # not marked completed, but its ranking and any valid diagnoses are kept.
-        if termination == "round_budget_exhausted" and self.final is None and self.last_stage_two is not None:
-            self.final = salvage(self, self.last_stage_two)
-            self._emit("salvaged_diagnosis", {"round": len(self.history), "diagnosis": self.final})
+        if (termination == "round_budget_exhausted" and self.final is None
+                and not getattr(self, 'verify_candidate_worklist', False)):
+            unresolved = [layer for layer in self.registry.layers
+                          if self.assessments.get(layer, {}).get("state") == "unresolved"]
+            if unresolved and not self._strict_candidates():
+                self._budget_diagnosis(unresolved)
+            elif self.last_stage_two is not None:
+                self.final = salvage(self, self.last_stage_two)
+                self._emit("salvaged_diagnosis", {"round": len(self.history), "diagnosis": self.final})
         self._emit("session_end", {"termination": termination, "stage": self.stage,
                                    "candidates": self._candidates(), "diagnosis": self.final})
         return self._save(termination)
+
+    def _budget_diagnosis(self, candidates):
+        """Ask for one final judgment without spending another investigation round."""
+        order_field = self.registry.order_field
+        notice = {"phase": "budget_fallback", "stage": self.stage, "candidates": candidates,
+                  "fault_types": {layer: self.registry.types[layer] for layer in candidates
+                                  if layer in self.registry.types},
+                  "next": (f"取证轮次已耗尽。比较候选列表中的所有暂挂项，依据已读证据推断最可能的根因。"
+                           f"只返回 JSON 对象，包含 {order_field}、diagnoses 和 explanation。"
+                           "只对列表中的层或服务排序，可以保留空排名。"
+                           "每条类型诊断填写 layer、fault_type、evidence_ids 和 explanation。"
+                           "可引用任一阶段的原始记录，边界型故障仍需 compare_presence 记录。"
+                           "证据不足以支持具体类型时保留层级或服务排名，令 diagnoses 为空。")}
+        self._append_message({"role": "user", "content": json.dumps(notice, ensure_ascii=False)})
+        messages, _ = self._request_messages()
+        request = (dict(self.backend.request_parameters()) if hasattr(self.backend, "request_parameters")
+                   else {"model": self.backend.model})
+        request.pop("tool_choice", None)
+        request.update(message_count=len(messages), messages_sha256=messages_digest(messages),
+                       tool_count=0, tools_sha256=digest([]))
+        exchange = {"phase": "budget_fallback", "round": self.round_no, "stage": self.stage,
+                    "candidates": candidates, "started_at": timestamp(), "status": "pending",
+                    "configuration": deepcopy(self.configuration), "request": request}
+        self.exchanges.append(exchange)
+        self._emit("llm_request", exchange)
+        print(f"[fallback] round={self.round_no} stage={self.stage} candidates={candidates}", flush=True)
+        self._save("running")
+        try:
+            message, metadata = self.backend.complete(messages, None)
+        except Exception as exc:
+            exchange.update(status="backend_error", error=error_info(exc), finished_at=timestamp())
+            self._emit("llm_error", {"round": self.round_no, "phase": "budget_fallback", "error": exchange["error"]})
+            return
+        exchange.update(response={"message": deepcopy(message), "metadata": deepcopy(metadata)},
+                        finished_at=timestamp())
+        self._record_completion_usage(metadata)
+        self._emit("llm_response", {"round": self.round_no, "phase": "budget_fallback", **exchange["response"]})
+        try:
+            if not self._valid_message(message) or message.get("tool_calls"):
+                raise ValueError("兜底诊断只接受 JSON")
+            self._append_message(deepcopy(message))
+            if metadata.get("finish_reason") == "length":
+                self.context_stats["truncations"] += 1
+                raise ValueError("兜底诊断输出被截断")
+            content = (message.get("content") or "").strip()
+            if content.startswith("```json") and content.endswith("```"):
+                content = content[7:-3].strip()
+            payload = json.loads(content)
+            if not isinstance(payload, dict):
+                raise ValueError("兜底诊断必须是 JSON 对象")
+            self._validate_budget_diagnosis(payload, candidates)
+        except ValidationErrors as exc:
+            exchange.update(status="rejected", errors=exc.errors)
+        except (ValueError, TypeError, KeyError) as exc:
+            exchange.update(status="rejected", error=error_info(exc))
+        else:
+            exchange["status"] = "processed"
+        self._emit("budget_diagnosis", {"round": self.round_no, "stage": self.stage,
+                                        "status": exchange["status"], "diagnosis": self.final,
+                                        **{key: exchange[key] for key in ("error", "errors") if key in exchange}})
+
+    def _request_messages(self):
+        return self.messages, {}
+
+    def _validate_budget_diagnosis(self, payload, candidates):
+        finish_diagnosis(self, payload, fallback_candidates=candidates)
 
     def _schemas(self, keep=None, stage=None):
         return self.registry.schemas(keep, self.stage if stage is None else stage)
@@ -356,6 +427,10 @@ class CounterfactualAgent:
             "reasoning_tokens": 0, "usage_rounds": 0,
         }
         self.max_prompt_tokens = 0
+
+    def _record_completion_usage(self, metadata):
+        for usage in completion_usages(metadata):
+            self._record_usage(usage)
 
     def _record_usage(self, usage):
         """Accumulate one response's usage; absent fields stay zero."""
@@ -404,7 +479,7 @@ class CounterfactualAgent:
         work, so a finished Stage 1 is not blocked.  This is the single
         definition shared by the ReAct and graph agents.
         """
-        if self.stage != 1 or not worklist.required(self.assessments, layers=worklist.layers_for(self)):
+        if self.stage != 1 or not worklist.required_for(self):
             return None
         if (self.max_rounds >= 8 and round_no >= self.max_rounds - 4
                 and self.last_commit_round < round_no - 1):
@@ -441,7 +516,7 @@ class CounterfactualAgent:
             raise ValueError("未知观测或诊断工具；流程控制函数不对 LLM 暴露")
         if name in SUBMITS and self.stage == 2:
             raise ValueError("第二阶段请使用 submit_diagnosis")
-        if name in DIAGNOSES and self.stage != 2:
+        if name in DIAGNOSES and self.stage != 2 and getattr(self, 'budget_fallback_candidates', None) is None:
             raise ValueError("submit_diagnosis 只在 Stage 2 可用")
         layer = args.get("layer") if name in CHECKS else None
         if self.stage == 2 and layer and layer not in self._strict_candidates():
@@ -500,11 +575,11 @@ class CounterfactualAgent:
                                'closed_rules': list(predictions(layer))
                                                + list(counterfactuals(layer))
                                                + list(controls(layer))})
-        return {'required': worklist.required(self.assessments, layers=layers),
-                'optional': worklist.optional(self.assessments, layers),
-                'candidates': worklist.candidates(self.assessments, layers),
+        work = worklist.summary(self)
+        if not getattr(self, 'verify_candidate_worklist', False):
+            work = {key: work[key] for key in ('required', 'optional', 'candidates', 'parked')}
+        return {**work,
                 'visible': self._candidates(),
-                'parked': worklist.parked(self.assessments, layers),
                 'ledger': ledger, 'pruned': pruned,
                 'last_commit_round': self.last_commit_round}
 

@@ -163,7 +163,10 @@ def batch_variant(path, payload):
             if config.get("agent") == "graph" or "state_view" in config:
                 budget = {k: config[k] for k in ("state_budget", "state_budget_policy")
                           if "state_budget_policy" in config and k in config}
-                return {**budget, "agent": "graph", "state_view": config.get("state_view", "semantic"),
+                workflow = {"workflow_version": config["workflow_version"]} if "workflow_version" in config else {}
+                questions = {"graph_questions": True} if config.get("graph_questions") else {}
+                return {**budget, **workflow, **questions,
+                        "agent": "graph", "state_view": config.get("state_view", "semantic"),
                         "project_transcript": config.get("project_transcript", False),
                         "m3": config.get("m3", False)}
             if config:
@@ -171,7 +174,7 @@ def batch_variant(path, payload):
     return {"agent": "react"}
 
 
-def load_index(dataset, output_root=None, sources=None, only_success=False, variant=None):
+def load_index(dataset, output_root=None, sources=None, only_success=False, variant=None, *, target_mapping=None):
     """Build the executed-sample index from mapping.json + results/artifacts."""
     index = ResumeIndex()
     paths = _mapping_paths(output_root=output_root, sources=sources)
@@ -180,7 +183,9 @@ def load_index(dataset, output_root=None, sources=None, only_success=False, vari
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ValueError(f"无法读取 resume mapping: {path}: {exc}") from exc
-        if variant is not None and batch_variant(path, payload) != variant:
+        # The in-place destination owns its completed results even when its
+        # recorded variant predates current metadata. Other batches must match.
+        if path != target_mapping and variant is not None and batch_variant(path, payload) != variant:
             continue
         index.mappings.append(str(path))
         batches = payload.get("batches") or [{}]

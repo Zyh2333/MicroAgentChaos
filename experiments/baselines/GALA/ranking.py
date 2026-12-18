@@ -175,7 +175,7 @@ def valid_confidence(value):
     return type(value) in (int, float) and 0 <= value <= 1
 
 
-def consolidate(session, telemetry, metric_ranks, trace_ranks, *, reserve, thinking_budget=None):
+def consolidate(session, telemetry, metric_ranks, trace_ranks, *, reserve):
     """Consolidation Agent (§3.1.3) — fuse asymmetric evidence, retaining provenance."""
     from .context import fit_context
 
@@ -189,7 +189,7 @@ def consolidate(session, telemetry, metric_ranks, trace_ranks, *, reserve, think
         'the metric context supports one. Preserve metrics-only candidates with conservative confidence. '
         'Use scores in [0,1] and observed names. Return '
         '{"ranking":[{"service":"...","fault":"...","confidence":0.0,"provenance":"both|trace|metrics"}]}.',
-        context, reserve=reserve, enforce_round_budget=True, thinking_budget=thinking_budget)
+        context, reserve=reserve, enforce_round_budget=True)
     ranking = response.get("ranking")
     inputs = {key: {row["service"] for row in items} for key, items in context.items()}
     hypotheses = {}

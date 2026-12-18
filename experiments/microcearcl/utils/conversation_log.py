@@ -49,19 +49,29 @@ class ConversationLog:
         artifact = Path(artifact)
         self.jsonl_path = artifact.with_suffix(".conversation.jsonl")
         self.text_path = artifact.with_suffix(".conversation.log")
+        self.verify_jsonl_path = artifact.with_suffix(".verify.jsonl")
         self.sequence = 0
+        self.verify_sequence = 0
         self.session_id = uuid4().hex
 
     def emit(self, event, payload):
         """Write each event before proceeding, including before external calls."""
-        self.sequence += 1
-        record = {"session_id": self.session_id, "sequence": self.sequence,
+        verify = event in ("verify_request", "verify_response")
+        if verify:
+            self.verify_sequence += 1
+            path, sequence = self.verify_jsonl_path, self.verify_sequence
+        else:
+            self.sequence += 1
+            path, sequence = self.jsonl_path, self.sequence
+        record = {"session_id": self.session_id, "sequence": sequence,
                   "timestamp": timestamp(), "event": event, **payload}
-        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.jsonl_path.open("a", encoding="utf-8") as handle:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if verify:
+            return
         with self.text_path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n[{record['timestamp']}] #{self.sequence} {event}\n")
             # Streamed: the indented pure-Python encoder otherwise builds the whole

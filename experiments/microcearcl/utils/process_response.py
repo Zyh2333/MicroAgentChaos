@@ -1,8 +1,8 @@
 """Apply incremental layer judgments through internal validators.
 
 Each submission is a delta: only the layers/rules the LLM advances are merged.
-Validation is all-or-nothing; provenance is still checked per citation, and
-tool-level ``observation-N`` ids expand to reviewed record ids first.
+R and C entries are checked before any ledger changes. A failed CF entry
+records its own gap, so the remaining assessment can still advance.
 """
 from copy import deepcopy
 
@@ -45,20 +45,14 @@ def _normalize(agent, assessment):
             for eid in ids:
                 result.append({**entry, 'evidence_id': eid})
         assessment[field] = result
-    cf = assessment.get('cf')
-    if isinstance(cf, list):
-        for entry in cf:
-            if not isinstance(entry, dict):
-                continue
-            for field in ('evidence_ids', 'control_ids', 'coverage_evidence_ids'):
-                ids, mapping = expand(entry.get(field), reviewed, f'cf.{field}')
-                expanded.update(mapping)
-                entry[field] = ids
     if 'support_coverage_ids' in assessment:
-        ids, mapping = expand(assessment.get('support_coverage_ids') or [], reviewed,
-                              'support_coverage_ids')
-        expanded.update(mapping)
-        assessment['support_coverage_ids'] = ids
+        if assess_layer.support_state_for(prior, assessment)[0] == 'absent':
+            ids, mapping = expand(assessment.get('support_coverage_ids') or [], reviewed,
+                                  'support_coverage_ids')
+            expanded.update(mapping)
+            assessment['support_coverage_ids'] = ids
+        else:
+            del assessment['support_coverage_ids']
     assessment['_auto_expanded'] = expanded
     return assessment
 
@@ -78,27 +72,6 @@ def _verify_entries(agent, assessment, field, role):
             raise ValueError(f"{field}[{index}] 引用无效：{entry.get('evidence_id')} / {entry.get('rule_id')}")
 
 
-def _verify_cf(agent, assessment):
-    entries = assessment.get("cf", [])
-    if not isinstance(entries, list):
-        raise ValueError("cf 必须为数组")
-    for index, entry in enumerate(entries, 1):
-        if not isinstance(entry, dict):
-            raise ValueError(f"cf[{index}] 须为对象")
-        for field in ("evidence_ids", "control_ids", "coverage_evidence_ids"):
-            ids = entry.get(field, [])
-            if not isinstance(ids, list) or any(not isinstance(eid, str) for eid in ids):
-                raise ValueError(f"cf[{index}].{field} 必须为记录 ID 数组")
-            for eid in ids:
-                result = verify_counterfactual.run(agent, {
-                    "layer": assessment.get("layer"), "role": "counterfactual",
-                    "evidence_id": eid, "rule_id": entry.get("rule_id"),
-                    "expectation": assessment.get("expectation"),
-                    "explanation": entry.get("explanation") or assessment.get("explanation")})
-                if not result["verified"]:
-                    raise ValueError(f"cf[{index}] 引用无效：{eid} / {entry.get('rule_id')}")
-
-
 def _verify_support_coverage(agent, assessment):
     layer = assessment.get("layer")
     rule = predictions(layer)[0] if layer in worklist.layers_for(agent) else None
@@ -113,7 +86,8 @@ def _verify_support_coverage(agent, assessment):
 
 def _compact(update):
     keys = ('layer', 'state', 'support_state', 'support_confirmed', 'parked',
-            'cached_rules', 'optional_rules', 'cf_states', 'veto_by', 'gaps', 'ignored')
+            'cached_rules', 'optional_rules', 'cf_states', 'veto_by', 'gaps', 'ignored',
+            'cf_errors', 'cf_gaps')
     return {key: update[key] for key in keys if key in update}
 
 
@@ -136,7 +110,7 @@ def _cite_index(agent, observations=4, records=3):
     return {obs: groups[obs][:records] for obs in order}
 
 
-def run(agent, payload):
+def run(agent, payload, *, review=None):
     if not isinstance(payload, dict):
         raise ValueError("判断必须为 JSON object")
     if agent.stage == 2:
@@ -171,9 +145,8 @@ def run(agent, payload):
                 assessment = _normalize(agent, assessment)
                 for field, role in ENTRY_FIELDS:
                     _verify_entries(agent, assessment, field, role)
-                _verify_cf(agent, assessment)
                 _verify_support_coverage(agent, assessment)
-                updates.append(assess_layer.run(agent, assessment))
+                updates.append(assess_layer.run(agent, assessment, review=review))
             except (ValueError, TypeError, KeyError) as exc:
                 code = 'layer_delta_invalid'
                 if '未在该层 check 中复核' in str(exc):
@@ -191,7 +164,10 @@ def run(agent, payload):
                   "ledger": _ledger(agent),
                   "cite_index": _cite_index(agent),
                   "pruning": worklist.effects(before, agent.assessments, layers)}
-        if worklist.ready(agent, complete=complete):
+        if getattr(agent, 'verify_candidate_worklist', False):
+            # Graph advances at the next round, after this round's hypothesis updates.
+            result["next"] = "复核 worklist.required 和 hypothesis_conflicts；阶段转换在下一轮开始时检查。"
+        elif worklist.ready(agent, complete=complete):
             result["transition"] = finish_layer_stage.run(agent, {"complete": complete})
             result["stage"] = agent.stage
             result["candidates"] = agent._candidates()
@@ -202,6 +178,9 @@ def run(agent, payload):
             if not remaining and not result["worklist"]["readers_done"]:
                 result["next"] = ("必需项已清空；还需调用 " + "、".join(worklist.readers_for(agent))
                                   + " 才能进入 Stage 2")
+            elif not result["strict_candidates"] and (complete or not remaining):
+                result["next"] = ("进入 Stage 2 前至少需要一个有证据支持的候选。"
+                                  "留在 Stage 1 继续取证，并用 submit_layer 更新层级判断。")
             else:
                 result["next"] = (f"仍有 {len(remaining)} 个必需项；只提交本轮推进的层，"
                                   "已关闭项不需要重复提交")

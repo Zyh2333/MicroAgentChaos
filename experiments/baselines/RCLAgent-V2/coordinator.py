@@ -270,6 +270,25 @@ Summarize self-state evidence as JSON:
     {{"layer":"...","rule_ids":[],"evidence_ids":[],"finding":"..."}}]}}"""
             return self._verify_span(prompt, self.runtime.span_tools)
 
+        if self.runtime is not None:
+            prompt = f"""Analyse the following span for self-contained anomalies.
+
+Span data:
+{json.dumps(self.raw, indent=2, ensure_ascii=False, default=str)}
+
+Steps:
+1. Start with the span's service and timestamp. Use read_metrics and read_traces for
+   metric changes and observed calls. Use read_metric_series or analyze_latency to check
+   relevant time windows. Trace and span timestamps are in epoch seconds and span durations
+   are in microseconds.
+2. Distinguish an originating failure from a propagated symptom using caller and callee
+   evidence. Use read_evidence to retrieve and cite the original records. Report missing
+   evidence as unknown.
+3. Return one JSON object with span_id, service_name, is_abnormal, has_metric_anomaly,
+   key_symptoms, hypothesis and evidence_ids. Base the assessment on this span and its evidence.
+"""
+            return self._verify_span(prompt, self.runtime.span_tools)
+
         prompt = f"""Analyse the following span for self-contained anomalies.
 
 Span data:
@@ -362,6 +381,9 @@ JSON conclusion (no markdown):
         if self.failure_domains:
             fallback = ("Return the self-state JSON requested at the beginning. Use the tool observations "
                         "and cite their record IDs with the relevant rule IDs. Mark insufficient evidence unknown.")
+        elif self.runtime is not None:
+            fallback = ("Return the self-state JSON requested at the beginning. Cite record IDs from the metric "
+                        "and trace observations, and mark insufficient evidence unknown.")
         else:
             fallback = f"""Based on all retrieved evidence above, produce a final
 JSON conclusion for this span (no markdown):
@@ -411,6 +433,22 @@ Output JSON only:
                         {"role": "user", "content": prompt}]
             return self.runtime.complete("consolidation", messages, agent=self.context)[0]
 
+        if self.runtime is not None:
+            rules = """- Compare this span with downstream findings to distinguish local failure and propagation.
+- Prefer the origin supported by consistent caller/callee observations or metric changes.
+- Preserve record IDs on which the hypothesis depends. State uncertainty when coverage is incomplete."""
+            fields = '"evidence_ids": []'
+        else:
+            rules = """- A child/descendant with ERROR LOGS is almost certainly the root cause.
+  Propagate that service upward with high confidence.
+- If multiple children are abnormal, prefer the one with ERROR LOGS over
+  one with only latency or metric anomalies.
+- If a child reports a root cause from even deeper (with error logs),
+  propagate THAT upward.
+- Only blame the current span if NO downstream child has error logs.
+- High latency in the current span is usually CAUSED BY a slow child —
+  this is NOT sufficient evidence to blame the current span."""
+            fields = '"has_error_logs": true/false'
         consolidation = f"""You are analysing span: {json.dumps(self.raw, ensure_ascii=False, default=str)}
 
 Your own self-evidence:
@@ -421,21 +459,13 @@ Downstream evidences from {len(downstream)} child span(s):
 
 Task: Synthesise these into a LOCAL root-cause hypothesis for your parent.
 CRITICAL REASONING RULES:
-- A child/descendant with ERROR LOGS is almost certainly the root cause.
-  Propagate that service upward with high confidence.
-- If multiple children are abnormal, prefer the one with ERROR LOGS over
-  one with only latency or metric anomalies.
-- If a child reports a root cause from even deeper (with error logs),
-  propagate THAT upward.
-- Only blame the current span if NO downstream child has error logs.
-- High latency in the current span is usually CAUSED BY a slow child —
-  this is NOT sufficient evidence to blame the current span.
+{rules}
 - Output JSON only (no markdown):
 {{
   "span_id": "...",
   "service_name": "...",
   "local_root_cause": "service name",
-  "has_error_logs": true/false,
+  {fields},
   "reason": "...",
   "confidence": 0.0
 }}"""
@@ -789,6 +819,7 @@ def _root_diagnosis(span_evidence, root_level_report, runtime, *, evidence_graph
                             "original_span_id and via_span_ids refer to the input trace, before renumbering.\n"
                             + evidence_summary)
     scope = ("all selected traces in this sample" if across_traces else "the current trace")
+    sources = "metric and trace evidence" if runtime is not None else "metric and log evidence"
     ranking_scope = ("Compare evidence across traces to distinguish recurring causes from propagation symptoms."
                      if across_traces else "Consider all three granularity levels: service, pod, node.")
     final_prompt = f"""You are the ROOT AGENT producing the FINAL diagnosis.
@@ -803,7 +834,7 @@ Global Evidence Graph ({len(span_evidence)} span evidences collected):
 Goal: identify the root-cause service.
 
 Ranking instructions:
-1. Rank candidates according to the evidence observed in {scope}, their metrics, and logs.
+1. Rank candidates according to the {sources} observed in {scope}.
 2. Prefer components whose abnormal evidence can causally explain upstream symptoms.
 3. {ranking_scope}
 4. You MUST call the `print_results` function with at least 10 candidates.

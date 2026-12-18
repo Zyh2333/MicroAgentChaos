@@ -427,7 +427,7 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
                 max_signals=DEFAULT_MAX_SIGNALS,
                 max_producers=DEFAULT_MAX_PRODUCERS,
                 summary_chars=DEFAULT_SUMMARY_CHARS,
-                selection=None, include_ids=True):
+                selection=None, include_ids=True, index_records=False):
     """Render open propositions as a bounded semantic digest.
 
     ``cf_rules``/``control_rules`` map a layer to its expected rule ids.  A
@@ -435,9 +435,8 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
     valid CF veto closes it; C controls only matter when several layers compete.
     ``assessments``/``layers`` only report layers that have not been assessed.
 
-    With ``selection``, proposition roles and overview samples refer to
-    ``state["evidence"]`` by id. Selected evidence is listed in ranked order.
-    ``None`` renders inline records with the fixed per-rule caps.
+    With a contribution selection or index_records, proposition roles and
+    overview samples refer to state["evidence"] by id.
     """
     class_sizes = Counter()
     bundle_sizes = Counter()
@@ -450,6 +449,7 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
     display_score = (independent_display_score(graph)
                      if selection is None and graph.corpus is not None else None)
     rule_text = rule_text or {}
+    indexed = selection is not None or index_records
 
     evidence = {}
 
@@ -476,6 +476,12 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
                 proposition, graph, adjacency, bundle_labels, max_independent, summary_chars, display_score)
             references = {"support": support, "independent": independent}
             reading = _reading(proposition, support, duplicates, independent)
+            if indexed:
+                references = {role: [record["id"] for record in records]
+                              for role, records in references.items()}
+                for ids in references.values():
+                    for evidence_id in ids:
+                        add_evidence(evidence_id)
         else:
             chosen = selection.by_rule.get(proposition.rule) or {}
             references = {
@@ -517,16 +523,15 @@ def graph_state(propositions, graph, assessments=None, rule_text=None,
     if not any(row["support"] or row.get("related") for row in rows) and graph.observations:
         overview = _overview(graph, bundle_sizes, bundle_labels, max_bundles,
                              max_signals, max_producers, summary_chars,
-                             include_ids=include_ids or selection is not None,
-                             inline_samples=selection is None)
+                             include_ids=include_ids or indexed, inline_samples=not indexed)
         if overview["largest_bundles"] or overview["error_signals"] or overview["top_producers"]:
             state["overview"] = overview
-            if selection is not None:
+            if indexed:
                 for group in ("largest_bundles", "error_signals"):
                     for sample in overview[group]:
                         add_evidence(sample["id"])
-    if selection is not None:
-        evidence_order = dict.fromkeys([*selection.active, *evidence])
+    if indexed:
+        evidence_order = dict.fromkeys([*(selection.active if selection is not None else ()), *evidence])
         state["evidence"] = {evidence_id: evidence[evidence_id]
                              for evidence_id in evidence_order if evidence_id in evidence}
     if round_no is not None:

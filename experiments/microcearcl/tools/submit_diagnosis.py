@@ -6,7 +6,7 @@ failure still leaves rounds to repair instead of consuming the final round.
 """
 from copy import deepcopy
 
-from ..utils.finish_diagnosis import ValidationErrors
+from ..utils.finish_diagnosis import ValidationErrors, budget_ranking
 from ..utils.process_response import run as process_response
 
 NAME = 'submit_diagnosis'
@@ -31,26 +31,31 @@ PARAMETERS = {
 
 
 def run(agent, arguments, stage):
-    if stage != 2:
+    fallback = getattr(agent, 'budget_fallback_candidates', None)
+    if stage != 2 and fallback is None:
         return {'committed': False,
                 'errors': [{'code': 'stage', 'message': 'submit_diagnosis 只在 Stage 2 可用'}]}
     # Keep the last Stage-2 payload even if validation fails, so budget
     # exhaustion can salvage the ordering and any valid diagnoses.
     order_field = agent.registry.order_field
-    if isinstance(arguments.get(order_field), list):
+    if fallback is None and isinstance(arguments.get(order_field), list):
         agent.last_stage_two = deepcopy(arguments)
     agent.context_stats['diagnosis_submissions'] += 1
     try:
-        result = process_response(agent, arguments)
+        result = (process_response(agent, arguments) if fallback is None
+                  else budget_ranking(agent, arguments, fallback))
     except ValidationErrors as exc:
         return {'committed': False, 'errors': exc.errors,
-                'rounds_remaining': agent.max_rounds - len(agent.history)}
+                'rounds_remaining': max(0, agent.max_rounds - len(agent.history))}
     except (ValueError, TypeError, KeyError) as exc:
         return {'committed': False,
                 'errors': [{'code': 'diagnosis_invalid', 'message': str(exc)}],
-                'rounds_remaining': agent.max_rounds - len(agent.history)}
+                'rounds_remaining': max(0, agent.max_rounds - len(agent.history))}
+    if not result:
+        return {'committed': False, 'errors': [{'code': 'ranking_empty', 'message': '没有可用的候选排序'}],
+                'rounds_remaining': 0}
     return {'committed': True, 'diagnosis': result,
             'diagnostic_status': result.get('diagnostic_status'),
             order_field: result.get(order_field),
             'fault_order': result.get('fault_order'),
-            'rounds_remaining': agent.max_rounds - len(agent.history)}
+            'rounds_remaining': max(0, agent.max_rounds - len(agent.history))}

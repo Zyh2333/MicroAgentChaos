@@ -69,6 +69,8 @@ class Registry:
         properties = self._properties(name)
         if not isinstance(arguments, dict):
             raise ValueError('工具参数必须为 JSON object')
+        if name in DIAGNOSES and getattr(self.agent, 'budget_fallback_candidates', None) is not None:
+            return self.modules[name].run(self.agent, arguments, stage)
         unknown = sorted(set(arguments) - set(properties))
         if unknown:
             # Name the offending keys: a bare "unsupported argument" leaves the
@@ -127,8 +129,18 @@ class Registry:
         return {'evidence_id': eid, 'data': result}
 
     def _properties(self, name):
+        if name in DIAGNOSES and getattr(self.agent, 'budget_fallback_candidates', None) is not None:
+            order = {'type': 'array', 'items': {'type': 'string'}}
+            if self.service_level:
+                return {'service_order': order}
+            return {'layer_order': order, 'diagnoses': {'type': 'array', 'items': {
+                'type': 'object', 'properties': {'layer': {'type': 'string'}, 'fault_type': {'type': 'string'}},
+                'required': ['layer', 'fault_type']}}}
         properties = {'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}} if name in self.readers else {}
         properties.update(getattr(self.modules[name], 'PARAMETERS', {}))
+        graph = getattr(self.agent, 'verify_candidate_worklist', False)
+        if name in SUBMITS and not graph:
+            properties.pop('unknown_rules', None)
         if self.service_level and name in SUBMITS:
             properties['layer'] = {'type': 'string', 'enum': list(self.layers),
                                    'description': '来自清单的候选服务名'}
@@ -138,8 +150,16 @@ class Registry:
         return properties
 
     def _description(self, name):
+        if name in DIAGNOSES and getattr(self.agent, 'budget_fallback_candidates', None) is not None:
+            return '轮次耗尽后的最终提交，只填写服务排序。' if self.service_level else (
+                '轮次耗尽后的最终提交，只填写候选层排序 layer_order 和类型排序 diagnoses。'
+                '每条 diagnoses 只填写 layer 和 fault_type。')
         if self.service_level and name in SUBMITS:
             return '提交一个候选服务的增量判断，layer 填服务名，附该服务的 R、CF 和 C 证据。'
         if self.service_level and name in DIAGNOSES:
+            if getattr(self.agent, 'verify_candidate_worklist', False):
+                return '一次提交全部 Stage 1 候选服务的 service_order，可引用图中的排序对照。'
             return '提交 Stage 2 服务排名 service_order、排序依据 ranking_basis 及 explanation。'
+        if name in DIAGNOSES and getattr(self.agent, 'verify_candidate_worklist', False):
+            return '一次提交全部 Stage 1 候选层的 layer_order 和所有类型的 diagnoses，各类型须引用已入图的原始记录并说明依据。'
         return self.modules[name].DESCRIPTION

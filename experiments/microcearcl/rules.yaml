@@ -115,10 +115,11 @@ layers:
       c2: 响应/执行图精确关联
     type_signatures:
       repeated_execution:
-        description: "重放上一条 LLM 响应，导致同一 agent 步骤重复执行。"
+        description: "重放上一条 LLM 响应，导致同一 agent 步骤重复执行或响应错乱导致任务失败。"
         phenomena:
           - "同一 task/阶段出现重复的 LLM 响应、工具调用或执行步骤。"
           - "重复内容相同且完整。"
+          - "接收结果错乱报错"
           - "不是 attempt 递增的正常重试。"
       truncated_result:
         description: "模型响应内容被截断，调用方收到不完整结果。"
